@@ -1,6 +1,6 @@
 # Look It Up: BCH variant (`bch` branch)
 
-This branch holds the codebook-free **BCH variant** from the paper "Look It Up: Multi-bit LLM Watermarking via Codebook Search". It covers only what differs from the main implementation. For the method, installation details, the full results and the citation, see the [README on `master`](https://github.com/jaroslawjanas/llmw-codebook/blob/master/README.md).
+This branch holds the codebook-free **BCH variant** from the paper "Look It Up: Multi-bit LLM Watermarking via Codebook Search". It covers only what differs from the main implementation. For the method, installation details and the citation, see the [README on `master`](https://github.com/jaroslawjanas/llmw-codebook/blob/master/README.md). The results are in the paper.
 
 ## How this branch differs
 
@@ -45,15 +45,27 @@ Use a separate folder for this branch. `output/` and `cache/` are not tracked, s
 ```bash
 git worktree add ../llmw-bch bch      # from an existing clone
 cd ../llmw-bch
-conda env create -f environment.yml -n llmw-bch
-conda activate llmw-bch
 ```
 
 Without an existing clone, use `git clone -b bch https://github.com/jaroslawjanas/llmw-codebook.git llmw-bch` instead of the first line.
 
-The environment differs from `master`: it pins `transformers` 4.51.3 and PyTorch 2.5.1 with CUDA 11.8, and it does not need Triton. The file declares the same environment name as `master`, which is why the command above passes `-n llmw-bch`. Adjust the PyTorch lines for your GPU as described on `master`.
+The environment is the one of `master`: both branches hold the same `environment.yml` and the same `docker/pip-lock.txt` (every package of the image with its exact version), so one Docker image, or one conda environment, serves both. This branch uses only a part of its packages; it does not need Triton.
 
-Gated models need a Hugging Face token in a file named `hf_token` in the folder root, containing the token and nothing else.
+**Docker.** This is how the experiments are run; "Running in Docker" in the README on `master` has the details.
+
+```bash
+bash docker/build.sh                                       # not needed if master's image is already built
+bash docker/run.sh --gpu 0 --fg -- bash docker/check.sh    # must end with ALL CHECKS PASSED
+bash docker/run.sh --gpu 0,1 --name demo -- python main.py --model facebook/opt-125m --n 16 --u 127 --n-prompts 5
+```
+
+A machine can name its cache folder once in `docker/local.conf` (copy `docker/local.conf.template`); for one model cache shared with `master`, name the same folder in both. Containers of this branch are named `codebook-bch-<name>`, and the defaults of `--cache` and `--output` come from `LLMWC_BCH_CACHE` and `LLMWC_BCH_OUTPUT`, so the two branches never write to the same results folder by accident. `runs/` is the place for experiment templates, as on `master`; none is included yet.
+
+`docker/check.sh` also tests that the environment still gives the paper's values: BCH codewords equal stored ones, and a stored text of a paper run is read back and decoded to the payload stored with it. The paper's results for this variant were made with `transformers` 4.51.3 and PyTorch 2.5.1; the check confirms that the current versions read those runs back unchanged.
+
+**conda.** `conda env create -f environment.yml`, then `conda activate llmw-codebook`, as on `master`.
+
+Gated models need a Hugging Face token: copy `.hftoken.template` to `.hftoken` in the folder root and put the token on its first line.
 
 ## Quick start
 
@@ -83,9 +95,9 @@ The remaining flags are the same as on `master`.
 
 ## Output
 
-Each run writes `output/<model>_<dataset>_n<n>_u<u>_<timestamp>/` with `config.json`, `results.txt`, `generations.csv` and `generations.txt`.
+Each run writes `output/<model>_<dataset>_n<n>_u<u>_<timestamp>/` with `config.json`, `provenance.json`, `results.txt`, `generations.csv` and `generations.txt`. With `--output-dir <folder>` the files go to exactly that folder instead. The two `generations` files are written in the order of the prompts, whatever the number of cards, and `generations.csv` starts with `prompt_number` (the number `generations.txt` gives the prompt). `config.json` records the image, the cards, a fingerprint of the code and the Hub commits of the model and the dataset; `provenance.json`, which every results folder gets, has the command line. As on `master`, `--dataset` also takes one data file on the Hub (`hf://datasets/<repository>@<commit>/<file> default <split> <column>`), which is how HC3 is read.
 
-- `config.json` has a `bch` block with the selected code: `m`, `n0`, `k`, `t`, `padding` and `shortening`.
+- `config.json` has a `bch` block with the selected code: `m`, `n0`, `k`, `t`, `padding` and `shortening`. It also records the versions of PyTorch and transformers, and the Docker image when the run was started through `docker/run.sh`.
 - `generations.csv` has the columns `watermark`, `codeword`, `decoded_codeword`, `recovered_watermark`, `bit_errors`, `successful_watermark`, `generated_token_ids`, `decoded_token_ids` and `generated_text`.
 
 `bit_errors` counts the positions where the bits read from the text differ from the codeword of the recovered payload. If at most `t` bits are wrong, the payload is recovered and `bit_errors` is the number of wrong bits. Beyond `t`, the decoder typically returns a different payload with a much larger `bit_errors`, so a threshold on `bit_errors` separates watermarked from non-watermarked text.
@@ -106,7 +118,7 @@ print(payload, bit_errors)                    # 1234567 3
 
 | Script | Purpose |
 |---|---|
-| `matchrate_at_fpr.py` | Match rate at a target false-positive rate. Decodes `--z` random bit sequences to set a `bit_errors` threshold, then scores every run in `output/` with the given `n` and `u`, grouped by model. |
+| `matchrate_at_fpr.py` | Match rate at a target false-positive rate. Decodes `--z` random bit sequences to set a `bit_errors` threshold, then scores every run in `output/` (or in the folder given with `--output-root`) with the given `n` and `u`, grouped by model. |
 | `auroc_bch.py` | ROC curve and AUROC for one run: `bit_errors` of successfully recovered texts against random bit sequences. |
 | `benchmark_bch_decode.py` | Encoding and decoding time per payload. |
 | `attack_robustness.py` | Match rate under bit-level substitution, insertion and deletion applied to the bits read from the text, for every budget from 0 to the maximum. Unlike on `master`, the attacks do not edit the text. |
@@ -118,15 +130,9 @@ python scripts/benchmark_bch_decode.py --n 24 --u 127 --z 10000
 python scripts/attack_robustness.py --n 24 --u 127 --attack-budget 0.1
 ```
 
-`<run>` is a run directory created by `main.py`. Each script writes its results to a new directory under `output/`. The first, second and fourth use all CPU cores by default (`--workers`), and each worker takes a few seconds to build its decoder.
+`<run>` is a run directory created by `main.py`. Each script writes its results to a new directory under `output/`, or to the folder given with `--output-dir`. `matchrate_at_fpr.py` and `attack_robustness.py` pool every run they find with the given `n` and `u`: by default in `output/`, with `--output-root <folder>` in that folder, so an experiment can keep its runs apart. The random negatives depend on `--seed` and `--z` only, not on the number of workers. The first, second and fourth use all CPU cores by default (`--workers`), and each worker takes a few seconds to build its decoder.
 
-## Results and limitations
+## Limitations
 
-From the paper, with logit bias `δ = 6` and greedy token selection:
-
-- **Match rate.** 99.1%, 98.6% and 97.6% for 16, 20 and 24 bits in 127 tokens, and 91.1% for 32 bits in 200 tokens (Llama 2 7B on OpenGen).
-- **Extraction time.** 2.3 ms per text at `u = 127` and 3.5 ms at `u = 200`, with no dependence on the number of payloads.
-- **Low-entropy models.** On instruction-tuned models the match rate for 24 bits drops to 56.5–64.5% at 127 tokens and to 39.6–43.8% at 200 tokens, where the shortened code corrects a smaller share of the bits.
+- **Low-entropy models.** Instruction-tuned models produce peaked output distributions that can overpower the logit bias, which lowers the match rate. It drops further at 200 tokens, where the shortened code corrects a smaller share of the bits than the code at its native length of 127.
 - **Edits.** Decoding compares bits at fixed positions, so an inserted or deleted token breaks it. Use Levenshtein search on `master` when texts may be edited.
-
-The full tables, the comparison with other methods and the citation are in the [README on `master`](https://github.com/jaroslawjanas/llmw-codebook/blob/master/README.md#results).
