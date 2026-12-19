@@ -31,7 +31,7 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 import src.paths as paths
 from src.model_formatters import format_prompt_for_model
-from src.utils import get_shuffled_essays, get_shuffled_texts, load_local_texts
+from src.utils import get_shuffled_essays, get_shuffled_texts, load_hf_token, load_local_texts
 
 
 def check_token_consistency(tokenizer, generated_ids: list[int]) -> bool:
@@ -51,9 +51,10 @@ def gpu_worker(config: dict, batch_items: list[tuple[int, str]], results_queue: 
     max_tokens = config["max_tokens"]
     model_name = config["model"]
 
-    tokenizer = AutoTokenizer.from_pretrained(model_name, cache_dir=model_cache)
+    token = load_hf_token()  # None for public models; gated ones need .hftoken
+    tokenizer = AutoTokenizer.from_pretrained(model_name, cache_dir=model_cache, token=token)
     model = AutoModelForCausalLM.from_pretrained(
-        model_name, cache_dir=model_cache,
+        model_name, cache_dir=model_cache, token=token,
         torch_dtype="auto" if device != "cpu" else torch.float32,
     ).to(device)
     model.eval()
@@ -127,6 +128,7 @@ def main():
     parser.add_argument("--num-gpus", type=int, default=0, help="Number of GPUs (0 = all available, default: 0)")
     parser.add_argument("--no-cuda", action="store_true", help="Disable CUDA")
     parser.add_argument("--cache-dir", type=str, default=paths.CACHE_DIR, help="Cache directory")
+    parser.add_argument("--output-dir", type=str, default=None, help="Write the results to exactly this folder (default: a new timestamped folder under output/)")
     args = parser.parse_args()
 
     # Parse n_prompts
@@ -267,8 +269,7 @@ def main():
     # Save to output/
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     model_clean = args.model.replace("/", "_")
-    output_dir = os.path.join("output", f"ti_benchmark_{model_clean}_{timestamp}")
-    os.makedirs(output_dir, exist_ok=True)
+    output_dir = paths.run_dir(args.output_dir, f"ti_benchmark_{model_clean}_{timestamp}", "output")
 
     results_path = os.path.join(output_dir, "results.txt")
     with open(results_path, "w") as f:

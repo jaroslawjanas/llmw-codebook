@@ -104,7 +104,17 @@ class CodebookHamming:
             raise RuntimeError("Codebook index not initialized")
 
         query = CodebookBase._pack_bits_1d(target_array, self.u)
-        distances, indices = self.index.search(query, 1)  # type: ignore
+        # One query is searched in one thread. Faiss shares queries out between threads,
+        # so a single query gains nothing from more of them, yet Faiss still starts a
+        # parallel region for every block of the codebook (256 blocks at n=24). On a
+        # 16-core server shared with other jobs that made a search take 1.8 s instead
+        # of 64 ms. Batch searches (index.search on many queries) keep all threads.
+        threads = faiss.omp_get_max_threads()
+        faiss.omp_set_num_threads(1)
+        try:
+            distances, indices = self.index.search(query, 1)  # type: ignore
+        finally:
+            faiss.omp_set_num_threads(threads)
         idx = int(indices[0, 0])
         dist = int(distances[0, 0])
         watermark = int(self.base.watermark_identities[idx])

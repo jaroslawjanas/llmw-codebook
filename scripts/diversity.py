@@ -43,6 +43,7 @@ import numpy as np
 import pandas as pd
 from tqdm import tqdm
 
+import src.paths as paths
 from scripts.utils import load_texts, parse_text_source, source_description
 
 
@@ -90,6 +91,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--save-dir", type=str, default="output",
         help="Base directory to save outputs (default: output)",
+    )
+    parser.add_argument(
+        "--output-dir", type=str, default=None,
+        help="Write the results to exactly this folder (default: a new timestamped folder under --save-dir)",
     )
 
     args = parser.parse_args()
@@ -245,8 +250,7 @@ def _output_results(
     """Aggregate results, print summary tables, save CSVs."""
 
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    run_dir = os.path.join(args.save_dir, f"diversity_{timestamp}")
-    os.makedirs(run_dir, exist_ok=True)
+    run_dir = paths.run_dir(args.output_dir, f"diversity_{timestamp}", args.save_dir)
 
     metrics = [
         ("distinct_1", "Distinct-1 (unique unigrams / total unigrams; higher = more diverse)"),

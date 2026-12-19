@@ -112,6 +112,10 @@ def parse_args() -> argparse.Namespace:
         "--save-dir", type=str, default="output",
         help="Base directory to save outputs (default: output)",
     )
+    parser.add_argument(
+        "--output-dir", type=str, default=None,
+        help="Write the results to exactly this folder (default: a new timestamped folder under --save-dir)",
+    )
 
     args = parser.parse_args()
 
@@ -307,14 +311,17 @@ def _output_results(
 
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     model_clean = args.model.replace("/", "_")
-    run_dir = os.path.join(args.save_dir, f"perplexity_{model_clean}_{timestamp}")
-    os.makedirs(run_dir, exist_ok=True)
+    run_dir = paths.run_dir(args.output_dir, f"perplexity_{model_clean}_{timestamp}", args.save_dir)
 
     # Per-condition CSVs and stats
     summary_records = []
 
     for condition, records in condition_results.items():
         df = pd.DataFrame(records)
+        # by text, not by arrival: with several cards the results arrive in an order
+        # that changes from run to run
+        if "index" in df.columns:
+            df = df.sort_values("index", kind="stable").reset_index(drop=True)
 
         # Save per-condition CSV
         csv_path = os.path.join(run_dir, f"{condition}.csv")

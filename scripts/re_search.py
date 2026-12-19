@@ -66,9 +66,12 @@ def main():
         help="Target distance metric",
     )
     parser.add_argument("--num-gpus", type=int, default=0, help="Number of GPUs for Triton search (0 = all available, default: 0)")
+    parser.add_argument("--output-dir", type=str, default=None, help="Write the results to exactly this folder; result files already in it are replaced (default: a new timestamped folder under output/)")
     parser.add_argument("--verbose", action="store_true", help="Show detailed progress")
 
     args = parser.parse_args()
+    if args.output_dir and os.path.abspath(args.output_dir) == os.path.abspath(args.experiment_dir):
+        parser.error("--output-dir must not be the experiment folder itself: its results would be overwritten")
 
     paths.ensure_directories()
 
@@ -213,8 +216,7 @@ def main():
     model_name_clean = config["model"]["name"].replace("/", "_")
     dataset_name_clean = config["dataset"]["name"].replace("/", "_")
     output_subdir = f"{model_name_clean}_{dataset_name_clean}_n{n}_u{u}_c-{codeword_generation}_{args.distance}_{timestamp}"
-    output_dir = os.path.join("output", output_subdir)
-    os.makedirs(output_dir, exist_ok=True)
+    output_dir = paths.run_dir(args.output_dir, output_subdir, "output")
 
     # config.json — deep copy, update distance and timestamp
     new_config = copy.deepcopy(config)
@@ -225,6 +227,9 @@ def main():
 
     # generations.csv — keep source columns, replace search results
     new_gen = pd.DataFrame({
+        # the prompt's number is carried along when the source run has it (runs made
+        # before the column was added do not)
+        **({"prompt_number": generations["prompt_number"].values} if "prompt_number" in generations.columns else {}),
         "codeword": generations["codeword"].values,
         "watermark": watermark_col,
         "decoded_codeword": generations["decoded_codeword"].values,
@@ -238,7 +243,9 @@ def main():
     source_txt = source_dir / "generations.txt"
     dest_txt = os.path.join(output_dir, "generations.txt")
     if source_txt.exists():
-        shutil.copy2(str(source_txt), dest_txt)
+        # the contents only: copying the timestamps too fails on folders where the
+        # user is not the files' owner (Docker Desktop mounts a Windows folder that way)
+        shutil.copyfile(str(source_txt), dest_txt)
 
     # results.txt
     total_rows = len(new_gen)

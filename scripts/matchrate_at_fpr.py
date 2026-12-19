@@ -426,6 +426,7 @@ def main():
     parser.add_argument("--bch-m", type=int, default=None, help="BCH field degree m (n0=2^m-1). If None, auto-select optimal")
     parser.add_argument("--output-root", type=str, default="output", help="Root directory with experiment outputs (default: output)")
     parser.add_argument("--save-dir", type=str, default="output", help="Directory to save analysis outputs (default: output)")
+    parser.add_argument("--output-dir", type=str, default=None, help="Write the results to exactly this folder (default: a new timestamped folder under --save-dir)")
     parser.add_argument("--include-models", type=str, nargs="+", default=None, help="Substring filter for model names")
     parser.add_argument("--num-gpus", type=int, default=0, help="Number of GPUs for Triton search (0 = all available, default: 0)")
     parser.add_argument("--verbose", action="store_true", help="Show detailed progress")
@@ -504,8 +505,7 @@ def main():
         f"_dist-{args.distance}_c-{args.codebook_generation}"
         f"_fpr{args.fpr_target}_{timestamp}"
     )
-    run_save_dir = os.path.join(args.save_dir, run_dir_name)
-    os.makedirs(run_save_dir, exist_ok=True)
+    run_save_dir = paths.run_dir(args.output_dir, run_dir_name, args.save_dir)
 
     # Step 5: Compute stats + write results.txt + table.png
     stats = compute_model_stats(model_to_df, threshold)

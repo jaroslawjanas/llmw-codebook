@@ -257,15 +257,18 @@ def _search_codebook(
     return int(best_idx), int(best_dist)
 
 
+# The batch search is two compiled functions, not one with a top_k branch: a Numba
+# function must have a single return type, and the best match alone gives 1-D
+# arrays while the k best give 2-D ones.
+
 @njit(cache=True, parallel=True)
 def _search_codebook_batch(
     queries_packed: np.ndarray,
     query_lens: np.ndarray,
     codebook_packed: np.ndarray,
     code_len: int,
-    top_k: int = 1,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Find closest codebook entry(ies) for each query in a batch.
+    """Find the closest codebook entry for each query in a batch.
 
     Parallelized across queries using prange. Each query scans the entire
     codebook sequentially (but different queries run on different cores).
@@ -275,40 +278,57 @@ def _search_codebook_batch(
         query_lens: (B,) int32, actual length of each query.
         codebook_packed: (N, num_words) uint64, codebook entries.
         code_len: codeword length in bits (u).
-        top_k: number of closest entries to return per query.
 
     Returns:
-        top_k == 1: (best_indices(B,), best_distances(B,))
-        top_k > 1: (best_indices(B,k), best_distances(B,k))
+        (best_indices(B,), best_distances(B,))
     """
     B = queries_packed.shape[0]
     N = codebook_packed.shape[0]
 
-    if top_k <= 1:
-        best_indices = np.empty(B, dtype=np.int64)
-        best_distances = np.empty(B, dtype=np.int32)
+    best_indices = np.empty(B, dtype=np.int64)
+    best_distances = np.empty(B, dtype=np.int32)
 
-        for q in prange(B):
-            q_packed = queries_packed[q]
-            q_len = int(query_lens[q])
-            q_num_words = (q_len + 63) // 64
-            q_trimmed = q_packed[:q_num_words]
+    for q in prange(B):
+        q_packed = queries_packed[q]
+        q_len = int(query_lens[q])
+        q_num_words = (q_len + 63) // 64
+        q_trimmed = q_packed[:q_num_words]
 
-            local_best_idx = np.int64(0)
-            local_best_dist = np.int32(q_len + code_len + 1)
+        local_best_idx = np.int64(0)
+        local_best_dist = np.int32(q_len + code_len + 1)
 
-            for i in range(N):
-                d = _myers_levenshtein(q_trimmed, q_len, codebook_packed[i], code_len)
-                if d < local_best_dist:
-                    local_best_dist = np.int32(d)
-                    local_best_idx = np.int64(i)
+        for i in range(N):
+            d = _myers_levenshtein(q_trimmed, q_len, codebook_packed[i], code_len)
+            if d < local_best_dist:
+                local_best_dist = np.int32(d)
+                local_best_idx = np.int64(i)
 
-            best_indices[q] = local_best_idx
-            best_distances[q] = local_best_dist
+        best_indices[q] = local_best_idx
+        best_distances[q] = local_best_dist
 
-        return best_indices, best_distances
+    return best_indices, best_distances
 
-    # top_k > 1: track top-k with insertion sort
+
+@njit(cache=True, parallel=True)
+def _search_codebook_batch_topk(
+    queries_packed: np.ndarray,
+    query_lens: np.ndarray,
+    codebook_packed: np.ndarray,
+    code_len: int,
+    top_k: int,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Find the top_k closest codebook entries for each query in a batch.
+
+    Same arguments as _search_codebook_batch, plus top_k (the number of entries
+    to return per query, closest first).
+
+    Returns:
+        (best_indices(B,k), best_distances(B,k))
+    """
+    B = queries_packed.shape[0]
+    N = codebook_packed.shape[0]
+
+    # track top-k with insertion sort
     best_indices = np.empty((B, top_k), dtype=np.int64)
     best_distances = np.empty((B, top_k), dtype=np.int32)
 
@@ -544,9 +564,14 @@ class CodebookLevenshtein:
                 queries_packed[i, : packed.shape[0]] = packed
 
         # Batch search
-        best_indices, best_distances = _search_codebook_batch(
-            queries_packed, query_lens, self.codebook_packed, self.u, top_k
-        )
+        if top_k <= 1:
+            best_indices, best_distances = _search_codebook_batch(
+                queries_packed, query_lens, self.codebook_packed, self.u
+            )
+        else:
+            best_indices, best_distances = _search_codebook_batch_topk(
+                queries_packed, query_lens, self.codebook_packed, self.u, top_k
+            )
 
         if distances_only:
             return best_distances

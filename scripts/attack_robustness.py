@@ -105,6 +105,14 @@ def parse_args() -> argparse.Namespace:
     # Output
     parser.add_argument("--save-dir", type=str, default="output",
         help="Directory to save analysis outputs (default: output)")
+    parser.add_argument("--output-dir", type=str, default=None,
+        help="Write the results to exactly this folder (default: a new timestamped folder under --save-dir)")
+    parser.add_argument(
+        "--max-failure-rate", type=float, default=0.05,
+        help="Largest share of paraphrase calls that may fail (default: 0.05). A failed call "
+             "is counted as a miss; above this share the results are still written, and the "
+             "script then ends with an error.",
+    )
     parser.add_argument("--verbose", action="store_true", help="Show detailed progress")
     parser.add_argument("--show", action="store_true", help="Display plots interactively")
     parser.add_argument("--no-truncate", action="store_true",
@@ -132,20 +140,36 @@ def parse_args() -> argparse.Namespace:
 # ---------------------------------------------------------------------------
 
 def _ensure_nltk_data(resources: list[str]) -> None:
-    """Download NLTK data to cache/nltk/ if not already present."""
+    """Make the NLTK data available, downloading to cache/nltk/ what is missing.
+
+    The Docker image carries fixed copies of the data and names them in NLTK_DATA. They
+    are used before anything in cache/nltk/, so that an attack made in the image does
+    not depend on what a download returned on some day. Without NLTK_DATA (outside
+    Docker) cache/nltk/ comes first and the data are downloaded there on first use.
+    """
     import nltk
 
     nltk_dir = os.path.abspath(paths.NLTK_CACHE_DIR)
     os.makedirs(nltk_dir, exist_ok=True)
 
-    # Prepend our cache dir so nltk finds data there
     if nltk_dir not in nltk.data.path:
-        nltk.data.path.insert(0, nltk_dir)
+        if os.environ.get("NLTK_DATA"):
+            nltk.data.path.append(nltk_dir)
+        else:
+            nltk.data.path.insert(0, nltk_dir)
+
+    def present(resource: str) -> bool:
+        # NLTK keeps some packages zipped (WordNet); find() sees those only under the zip's name
+        for name in (resource, resource + ".zip"):
+            try:
+                nltk.data.find(name)
+                return True
+            except LookupError:
+                pass
+        return False
 
     for resource in resources:
-        try:
-            nltk.data.find(resource)
-        except LookupError:
+        if not present(resource):
             nltk.download(resource.split("/")[-1], download_dir=nltk_dir, quiet=True)
 
 
@@ -256,7 +280,9 @@ def _get_synonyms(word: str, pos) -> list[str]:
             name = lemma.name()
             if name.lower() != word.lower() and "_" not in name:
                 synonyms.add(name)
-    return list(synonyms)
+    # Sorted: the caller picks a synonym by position with its seeded generator, and a set
+    # of strings comes out in a different order in every Python process.
+    return sorted(synonyms)
 
 
 def apply_synonym_replace(
@@ -1101,8 +1127,7 @@ def main():
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     budget_str = str(args.attack_budget).replace(".", "p")
     run_dir_name = f"word_attack_n{n}_u{u}_budget-{budget_str}_{timestamp}"
-    run_save_dir = os.path.join(args.save_dir, run_dir_name)
-    os.makedirs(run_save_dir, exist_ok=True)
+    run_save_dir = paths.run_dir(args.output_dir, run_dir_name, args.save_dir)
 
     if args.verbose:
         print(f"\nSaving results to: {run_save_dir}")
@@ -1112,6 +1137,22 @@ def main():
     create_bar_chart(baseline, attack_results, args, config, run_save_dir)
 
     print(f"\nDone. Results saved to: {run_save_dir}")
+
+    # A paraphrase call that failed is skipped and counted as a miss. A few are harmless;
+    # many would lower the match rate without anyone noticing. (A text too short to
+    # attack is skipped too, but that is not a failed call.)
+    paraphrased = attack_results.get("paraphrase")
+    if paraphrased is not None and len(paraphrased) > 0 and "skipped" in paraphrased.columns:
+        failed = int((paraphrased["skipped"] & (paraphrased["skip_reason"] != "text too short")).sum())
+        failure_rate = failed / len(paraphrased)
+        if failure_rate > args.max_failure_rate:
+            print(
+                f"\nERROR: {failed} of {len(paraphrased)} paraphrase calls failed ({failure_rate:.1%}); "
+                f"--max-failure-rate allows {args.max_failure_rate:.1%}. They are counted as misses, so "
+                f"the paraphrase row above is not usable as it is. The files were written all the same.",
+                file=sys.stderr,
+            )
+            sys.exit(3)
 
 
 if __name__ == "__main__":

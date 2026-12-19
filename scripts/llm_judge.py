@@ -45,6 +45,7 @@ import numpy as np
 import pandas as pd
 from tqdm import tqdm
 
+import src.paths as paths
 from scripts.utils import load_experiment, parse_text_source, source_description
 
 
@@ -481,8 +482,7 @@ def _output_results_pairwise(
 ) -> str:
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     model_clean = args.judge_model.replace("/", "_")
-    run_dir = os.path.join(args.save_dir, f"llm_judge_pairwise_{model_clean}_{timestamp}")
-    os.makedirs(run_dir, exist_ok=True)
+    run_dir = paths.run_dir(args.output_dir, f"llm_judge_pairwise_{model_clean}_{timestamp}", args.save_dir)
     _save_config(run_dir, args, source_descriptions)
 
     df = pd.DataFrame(results)
@@ -651,6 +651,16 @@ def parse_args() -> argparse.Namespace:
         "--save-dir", type=str, default="output",
         help="Base directory to save outputs (default: output)",
     )
+    parser.add_argument(
+        "--output-dir", type=str, default=None,
+        help="Write the results to exactly this folder (default: a new timestamped folder under --save-dir)",
+    )
+    parser.add_argument(
+        "--max-failure-rate", type=float, default=0.05,
+        help="Largest share of judge calls that may fail or give no readable choice (default: 0.05). "
+             "Such calls are counted as ties; above this share the results are still written, "
+             "and the script then ends with an error.",
+    )
     parser.add_argument("--verbose", action="store_true", help="Show detailed per-evaluation output")
 
     args = parser.parse_args()
@@ -750,6 +760,20 @@ def main():
     )
 
     _output_results_pairwise(results, source_descs, args, cost_tracker, name_a, name_b)
+
+    # A call that failed, or an answer without a readable choice, is counted as a tie.
+    # A few are harmless; many would shift the result without anyone noticing.
+    failed = sum(1 for result in results if result.get("choice") is None)
+    failure_rate = failed / len(results) if results else 0.0
+    if failure_rate > args.max_failure_rate:
+        print(
+            f"\nERROR: {failed} of {len(results)} judge calls failed or gave no readable choice "
+            f"({failure_rate:.1%}); --max-failure-rate allows {args.max_failure_rate:.1%}. "
+            f"They are counted as ties, so the results above are not usable as they are. "
+            f"The files were written all the same.",
+            file=sys.stderr,
+        )
+        sys.exit(3)
 
 
 if __name__ == "__main__":

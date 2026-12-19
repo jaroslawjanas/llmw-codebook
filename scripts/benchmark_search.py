@@ -62,6 +62,7 @@ def parse_args() -> argparse.Namespace:
 
     # Output
     parser.add_argument("--save-dir", type=str, default="output", help="Directory to save benchmark results (default: output)")
+    parser.add_argument("--output-dir", type=str, default=None, help="Write the results to exactly this folder (default: a new timestamped folder under --save-dir)")
 
     return parser.parse_args()
 
@@ -385,10 +386,11 @@ def main() -> None:
 
     # Output
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    save_dir = os.path.join(
-        args.save_dir,
+    save_dir = paths.run_dir(
+        args.output_dir,
         f"benchmark_n{args.n}_u{args.u}_z{args.z}"
         f"_dist-{args.distance}_c-{args.codebook_generation}_{timestamp}",
+        args.save_dir,
     )
     save_path = os.path.join(save_dir, "results.txt")
     write_results(args, results, sys_info, save_path)

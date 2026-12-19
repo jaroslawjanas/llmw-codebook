@@ -27,6 +27,7 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 import numpy as np
 
+import src.paths as paths
 from src.codebooks import (
     BCHCodewordGenerator,
     CodebookBase,
@@ -57,6 +58,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--z", type=int, default=1000, help="Samples per n step, capped at 2^n (default: 1000)")
     parser.add_argument("--seed", type=int, default=42, help="Random seed for sampling (default: 42)")
     parser.add_argument("--num-gpus", type=int, default=0, help="GPUs for Triton search (0=all, default: 0)")
+    parser.add_argument("--output-dir", type=str, default=None, help="Write the results to exactly this folder (default: a new timestamped folder under output/)")
     parser.add_argument("--verbose", action="store_true", help="Detailed per-step output")
 
     return parser.parse_args()
@@ -147,11 +149,11 @@ def save_results(
 
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     distance_label = args.distance.replace("-triton", "")
-    output_dir = os.path.join(
-        "output",
+    output_dir = paths.run_dir(
+        args.output_dir,
         f"spread_vs_n_c-{args.codebook_generation}_u{args.u}_z{args.z}_{distance_label}_{timestamp}",
+        "output",
     )
-    os.makedirs(output_dir, exist_ok=True)
 
     # Save CSV
     csv_path = os.path.join(output_dir, "spread_vs_n.csv")

@@ -27,6 +27,8 @@ import pandas as pd
 # Add parent directory to path for imports
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+import src.paths as paths
+from scripts.utils.loading import BIT_STRING_COLUMNS
 from scripts.utils.negative_generation import load_or_generate_negatives
 
 
@@ -83,7 +85,7 @@ def load_experiment(input_dir: Path) -> tuple[dict, pd.DataFrame]:
     with open(config_path, "r") as f:
         config = json.load(f)
 
-    df = pd.read_csv(generations_path)
+    df = pd.read_csv(generations_path, dtype=BIT_STRING_COLUMNS)
     return config, df
 
 
@@ -368,15 +370,12 @@ def main() -> None:
     print(f"At 1% FPR threshold (distance <= {ref_threshold}): TPR = {ref_tpr * 100:.2f}%")
 
     # Create output directory
-    if args.output_dir is None:
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        output_dir = Path(__file__).parent.parent / "output" / (
-            f"auroc_{model.replace('/', '_')}_n{n}_u{u}_{codeword_generation}_{distance}_{timestamp}"
-        )
-    else:
-        output_dir = args.output_dir
-
-    output_dir.mkdir(parents=True, exist_ok=True)
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    output_dir = Path(paths.run_dir(
+        args.output_dir,
+        f"auroc_{model.replace('/', '_')}_n{n}_u{u}_{codeword_generation}_{distance}_{timestamp}",
+        Path(__file__).parent.parent / "output",
+    ))
 
     # Generate outputs
     create_roc_csv(thresholds, fpr, tpr, output_path=output_dir / "roc_curve.csv")
