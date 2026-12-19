@@ -1,38 +1,72 @@
-# Note you can just comment out pytorch installation and install
-# whatever version and CUDA you need from https://pytorch.org/get-started/locally/
+# The Python environment of this project.
+#
+# docker/Dockerfile installs exactly this file, so it is the one place where a
+# package is added or a version is changed. After a change: docker/build.sh --relock
+# The same file also works without Docker:  conda env create -f environment.yml
+#
+# The master and bch branches hold the same file and so share one image. Keep the
+# two copies identical; bch uses only a part of the packages.
+#
+# Every package named here has an exact version: the set that passed
+# docker/check.sh on a GTX 1080 (2026-12-16) and on an H100 (2026-12-19). The
+# packages they pull in are not listed here. For the Docker image they are fixed by
+# docker/pip-lock.txt, which holds every installed version; docker/build.sh --relock
+# rewrites it after a change to this file. Without Docker, pip chooses those
+# versions on the day of the install.
+#
+# torch is 2.14.1 because it is the last torch with a build for CUDA 12.6, and
+# that build covers both a GTX 1080 and H100 cards (the CUDA 13 builds leave out
+# the GTX 1080's generation). The machine needs an NVIDIA driver of version 560.28
+# or newer.
+#
+# Triton (the Levenshtein search on the card) has no line of its own on Linux:
+# torch requires the Triton version it was built with and pip installs it. On
+# Windows, where torch brings none, triton-windows is installed in its place.
+#
+# Two packages are held at the version the paper's analysis was made with, because
+# the newest ones failed here:
+#   - pandas 3 reads the bit strings in generations.csv as integers and so drops
+#     the leading zeros of a codeword (2.3.3 reads them as text);
+#   - nltk 3.10 refuses a data folder that another account can write to, which is
+#     how Docker Desktop shows a Windows folder, so the word attacks of
+#     scripts/attack_robustness.py found no data (3.9.3 has no such rule).
+# Every check and comparison of this setup was made with these two versions.
+#
+# A changed version must still give the paper's values. docker/check.sh tests that
+# (see docker/check_env.py): it reads a text of a paper run back to the stored
+# bits, and compares small codebooks with stored hashes. The paper's runs were
+# made with torch 2.5.1; this set reads them back bit for bit and rebuilds the
+# paper's n=24, u=200 codebook to the same hash.
 name: llmw-codebook
 channels:
-  - pytorch
-  - nvidia
   - conda-forge
-  - defaults
 dependencies:
-  - python=3.10
-# -- Pytorch --
-  - pytorch::pytorch=2.5.1 #2.4.1 might be needed for some older GPUs
-  - pytorch::pytorch-cuda=12.4
-# -------------
-  - datasets=3.6.0
-  - tqdm=4.67.1
-  - numpy>=2
-  - sentencepiece=0.2.0
-  - pillow>=11, <12 # Some models might need this for AutoProcessor
-  - scipy>=1.1
-  - matplotlib>=3.10
-  - seaborn>=0.13
-  - nltk>=3.8
-  - numba>=0.61
-  - rapidfuzz=3.14.3
-  - c-compiler  # Needed by Triton to build CUDA utilities
+  - python=3.14.11
   - pip
   - pip:
-    - transformers>=5.5.0   # Gemma 4 requires 5.5+; moved from conda (conda-forge lags PyPI for HF packages)
-    - accelerate>=1.1.0
-    - huggingface_hub>=0.28.0
-    - protobuf==6.32.0
-    - faiss-cpu>=1.12.0
-    - galois==0.4.6
-    # Triton (--distance levenshtein-triton): uncomment ONE line for your platform
-    # - triton-windows>=3.0.0  # Windows
-    - triton>=3.0.0  # Linux (if libcuda.so missing: ln -s libcuda.so.1 libcuda.so)
-    - openai>=1.0.0  # Paraphrasing attack API (OpenRouter / any OpenAI-compatible provider)
+    - --extra-index-url https://download.pytorch.org/whl/cu126
+    - torch == 2.14.1+cu126
+    - transformers == 5.24.1
+    - tokenizers == 0.23.3
+    - huggingface_hub == 2.5.0
+    - safetensors == 0.8.0
+    - accelerate == 1.16.0
+    - datasets == 5.2.0
+    - numpy == 2.5.5
+    - scipy == 1.18.1
+    - pandas == 2.3.3
+    - sentencepiece == 0.2.3
+    - protobuf == 7.36.2
+    - pillow == 13.0.0
+    - tqdm == 4.70.1
+    # codebook search: Hamming (Faiss), Levenshtein on the CPU (Numba), BCH codewords (galois)
+    - faiss-cpu == 1.16.1
+    - numba == 0.68.1
+    - galois == 0.4.13
+    - triton-windows == 3.8.0.post29 ; platform_system == "Windows"
+    # analysis scripts: edit distances, text statistics, figures, calls to a judge or paraphrasing service
+    - rapidfuzz == 3.14.7
+    - nltk == 3.9.3
+    - matplotlib == 3.11.2
+    - seaborn == 0.13.2
+    - openai == 3.71.0

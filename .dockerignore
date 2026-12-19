@@ -1,0 +1,10 @@
+# What may enter an image build: the package list and its lock, nothing else.
+#
+# The image holds an environment only. Code, model weights, datasets, codebooks,
+# results and the access token (.hftoken) stay in the repository folder and are
+# mounted into containers by docker/run.sh; they are never copied into an image.
+# Without this file "docker build" would first copy the whole folder, model cache
+# included, to Docker.
+*
+!environment.yml
+!docker/pip-lock.txt

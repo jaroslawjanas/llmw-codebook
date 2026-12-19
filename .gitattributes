@@ -1,0 +1,4 @@
+# Unix line endings for every text file, on every machine.
+# The folder is copied to the Linux server as it is (sync.ps1), so a shell script
+# saved with Windows line endings would not run there.
+* text=auto eol=lf

@@ -1,0 +1,11 @@
+# Settings of this machine for docker/run.sh.
+#
+# Copy this file to docker/local.conf and set what applies. docker/local.conf is not
+# tracked by git and is not synced between machines.
+#
+# cache: the folder for downloaded models, datasets and the codebooks, used when
+# neither --cache nor the environment variable names one. On a machine with a small
+# home disk, name a folder on a large disk here; a model takes many GB. Without a
+# line here the cache is cache/ in this folder.
+#
+# cache = /path/on/a/large/disk/llmw-codebook/cache

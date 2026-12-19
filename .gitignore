@@ -1,35 +1,41 @@
-# Model cache directory
+# Downloads (models, datasets), codebooks, results of runs, job and build logs
 cache/
-
-# Output directory
 output/
-
-# Console logs
 logs/
-
-# Scripts output directory
 scripts/output/
 
-# Python bytecode
+# Python
 __pycache__/
 *.py[cod]
 
-# HuggingFace token file
+# Hugging Face access token (see .hftoken.template); hf_token is its old name
+.hftoken
 hf_token
 
-# Exclude unison profile files
-*.prf
+# Keys of the services some scripts call (see .env.template)
+.env
 
-# AI
+# Docker (see docker/): the home folder docker/run.sh gives a container
+/.home/
+/docker/local.conf
+
+# runs/: only the templates (*.template.sh) are tracked. Your own run scripts stay
+# on your machine and are never committed.
+/runs/*
+!/runs/*.template.sh
+!/runs/.gitkeep
+
+# Sync with the server: the script names the server and the account
+sync.ps1
+*.prf
+*.unison.tmp
+
+# Assistant and editor folders
 .claude/
 .clinerules/
-
-# Experiment utomation files
-*.sh
-*bat
-
-# VSCode
 .vscode/
+.idea/
 
-# Paper
+# Not part of the code
 paper/
+video/
