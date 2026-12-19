@@ -19,10 +19,28 @@ except ImportError as e:
         "Install it with: pip install galois"
     ) from e
 
+import numba
+
 from src.bch_params import BCHParams, select_bch_parameters, print_bch_warnings, format_bch_summary
 
 
 ArrayLike = Union[list, np.ndarray]
+
+
+def _one_thread() -> None:
+    """Make galois code in the calling thread only.
+
+    galois compiles its coders for parallel execution, which pays off when thousands
+    of words are coded in one call. This class codes one word per call, and starting
+    a parallel region for one word costs far more than coding it: on a 16-core server
+    shared with other jobs a decode took 2.9 s with Numba's default of one thread per
+    core, and 0.4 ms with one thread. The result is the same either way.
+
+    The setting is Numba's and holds for the calling thread. Nothing else in this
+    project runs Numba in parallel.
+    """
+    if numba.get_num_threads() != 1:
+        numba.set_num_threads(1)
 
 
 class BCHCodec:
@@ -61,6 +79,7 @@ class BCHCodec:
     ) -> None:
         self.n = n  # Message length (watermark bits)
         self.u = u  # Desired codeword length
+        _one_thread()
 
         # Select BCH parameters (t=0 placeholder)
         self.params = select_bch_parameters(n, u, m=bch_m)
@@ -111,6 +130,7 @@ class BCHCodec:
         Returns:
             Binary array of length u (codeword with shortening/padding applied)
         """
+        _one_thread()
         msg_arr = self._validate_binary_input(message, self.n, "message")
 
         # Pad message to k bits (BCH message length, zeros at positions [n:k])
@@ -164,6 +184,7 @@ class BCHCodec:
             - bit_errors: Number of errors corrected. If exceeds t, decoding
                           failed and the result is unreliable.
         """
+        _one_thread()
         cw_arr = self._validate_binary_input(codeword, self.u, "codeword")
 
         # Reconstruct n0-bit native codeword by undoing shortening/padding

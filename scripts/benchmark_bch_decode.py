@@ -32,6 +32,7 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 import numpy as np
 
+import src.paths as paths
 from src.bch_codec import BCHCodec
 from src.bch_params import format_bch_summary
 
@@ -53,6 +54,7 @@ def parse_args() -> argparse.Namespace:
 
     # Output
     parser.add_argument("--save-dir", type=str, default="output", help="Directory to save benchmark results (default: output)")
+    parser.add_argument("--output-dir", type=str, default=None, help="Write the results to exactly this folder (default: a new timestamped folder under --save-dir)")
 
     return parser.parse_args()
 
@@ -347,9 +349,10 @@ def main() -> None:
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     m_tag = f"m{codec.params.m}"
     err_tag = f"_err{args.error_rate}" if args.error_rate > 0 else ""
-    save_dir = os.path.join(
-        args.save_dir,
+    save_dir = paths.run_dir(
+        args.output_dir,
         f"benchmark_bch_n{args.n}_u{args.u}_z{args.z}_{m_tag}{err_tag}_{timestamp}",
+        args.save_dir,
     )
     save_path = os.path.join(save_dir, "results.txt")
     write_results(args, codec, encode_results, decode_results, sys_info, save_path)

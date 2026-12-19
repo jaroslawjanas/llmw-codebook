@@ -24,6 +24,7 @@ from tqdm import tqdm
 # Add parent directory to path for imports
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+import src.paths as paths
 from scripts.utils import discover_experiments, load_and_merge
 from scripts.utils.parallel import (
     create_bch_pool,
@@ -60,6 +61,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--workers", type=int, default=0,
         help="Number of parallel workers for negative generation (default: 0 = auto = cpu_count)"
+    )
+    parser.add_argument(
+        "--output-root", type=Path, default=None,
+        help="Folder whose sub-folders are the runs to analyse (default: output/). "
+             "Every run in it with this n and u is pooled, so give an experiment a folder of its own."
+    )
+    parser.add_argument(
+        "--output-dir", type=Path, default=None,
+        help="Write the results to exactly this folder (default: a new timestamped folder under output/)"
     )
     args = parser.parse_args()
 
@@ -405,7 +415,7 @@ def main() -> None:
     args = parse_args()
 
     # Discover experiments with matching n and u
-    experiments = discover_experiments()
+    experiments = discover_experiments(args.output_root)
 
     if experiments.empty:
         print("Error: No experiments found in output directory")
@@ -459,10 +469,11 @@ def main() -> None:
 
     # Create output directory
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    output_dir = Path(__file__).parent.parent / "output" / (
-        f"matchrate_at_fpr_n{args.n}_u{args.u}_z{args.z}_fpr{args.fpr_target}_{timestamp}"
-    )
-    output_dir.mkdir(parents=True, exist_ok=True)
+    output_dir = Path(paths.run_dir(
+        args.output_dir,
+        f"matchrate_at_fpr_n{args.n}_u{args.u}_z{args.z}_fpr{args.fpr_target}_{timestamp}",
+        Path(__file__).parent.parent / "output",
+    ))
 
     # Phase 4: Generate outputs
     create_results_txt(

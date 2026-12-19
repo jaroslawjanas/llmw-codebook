@@ -14,9 +14,11 @@ import pandas as pd
 import os
 import time
 from datetime import datetime
+from importlib.metadata import version as package_version
 from multiprocessing import Process, Queue
 import src.paths as paths
-from src.utils import get_shuffled_essays
+import src.provenance as provenance
+from src.utils import get_shuffled_essays, ResultsInPromptOrder
 from src.llm_watermark import LLMWatermarkEncoder, LLMWatermarkDecoder
 from src.bch_codec import BCHCodec
 from src.bch_params import format_bch_summary
@@ -38,6 +40,12 @@ def gpu_generation_worker(watermarker_config, batch_items, results_queue):
 
     for prompt_idx, prompt, codeword, watermark_int in batch_items:
         try:
+            # The sampler draws from torch's global generator. It is seeded here for each
+            # prompt, from the run's seed and the prompt's number, so that a text sampled at
+            # a temperature above 0 depends on nothing else: not on which worker process or
+            # card writes it, nor on the prompts written before it. Greedy generation
+            # (temperature 0) draws nothing and is not affected.
+            torch.manual_seed(watermarker_config['seed'] + prompt_idx)
             gen_start = time.time()
             result = watermarker.generate_text(
                 prompt=prompt,
@@ -89,6 +97,7 @@ def main():
     parser.add_argument("--dataset", type=str, nargs=4, default=["ChristophSchuhmann/essays-with-instructions", "default", "train", "instructions"],
                         help="Hugging Face dataset to use for prompts. Format: '<org>/<dataset name>' '<subset>' '<split>' '<column>'. Default: 'ChristophSchuhmann/essays-with-instructions' 'default' 'train' 'instructions'")
     parser.add_argument("--cache-dir", type=str, default=paths.CACHE_DIR, help="Cache directory for models and datasets")
+    parser.add_argument("--output-dir", type=str, default=None, help="Write the results to exactly this folder; result files already in it are replaced (default: a new timestamped folder under output/)")
     parser.add_argument("--no-cuda", action="store_true", help="Disable CUDA even if available")
     parser.add_argument("--context-window", type=int, default=1500, help="Maximum number of tokens to use as context for generation (default: 1500)")
     parser.add_argument("--temperature", "--temp", type=float, default=0.0, help="Sampling temperature (default: 0.0 = greedy sampling, higher = more random)")
@@ -158,6 +167,7 @@ def main():
             parser.error(f"--n-prompts must be a positive integer or 'all', got '{args.n_prompts}'")
 
     # Get prompts
+    dataset_info = {}       # receives "revision": the Hub commit of the dataset
     if args.prompt:
         # Single custom prompt
         prompts = [args.prompt]
@@ -174,7 +184,8 @@ def main():
             dataset_split=dataset_split,
             dataset_column=dataset_column,
             seed=args.seed,
-            n_prompts=n_prompts
+            n_prompts=n_prompts,
+            info=dataset_info,
         )
         if args.verbose:
             print(f"\n--- Prompt from {dataset_name}/{dataset_subset} ({dataset_split} split, {dataset_column} column) ---")
@@ -193,8 +204,7 @@ def main():
     dataset_name_clean = dataset_name.replace("/", "_")
 
     output_subdir = f"{model_name_clean}_{dataset_name_clean}_n{args.n}_u{args.u}_{timestamp}"
-    output_dir = os.path.join("output", output_subdir)
-    os.makedirs(output_dir, exist_ok=True)
+    output_dir = paths.run_dir(args.output_dir, output_subdir, "output")
 
     stats_file = os.path.join(output_dir, "statistics.csv")
     generations_txt_file = os.path.join(output_dir, "generations.txt")
@@ -205,7 +215,8 @@ def main():
         print(f"Warning: Failed to initialize generations.txt: {e}")
 
     # Initialize per-generation outputs DataFrame
-    generations_columns = ["watermark", "codeword", "decoded_codeword", "recovered_watermark", "bit_errors", "successful_watermark", "generated_token_ids", "decoded_token_ids", "generated_text"]
+    # prompt_number is the number generations.txt gives the prompt: 1 for the first prompt
+    generations_columns = ["prompt_number", "watermark", "codeword", "decoded_codeword", "recovered_watermark", "bit_errors", "successful_watermark", "generated_token_ids", "decoded_token_ids", "generated_text"]
     generations_df = pd.DataFrame(columns=generations_columns)
 
     #----------------------------------------#
@@ -218,6 +229,10 @@ def main():
         bch_m=args.bch_m,
         verbose=args.verbose
     )
+
+    # One decode before any is timed: the first call compiles the decoder, which takes
+    # about a second and would otherwise be counted as the first text's decode time.
+    bch_codec.decode_int(bch_codec.encode_int(0))
 
     print(f"\n{format_bch_summary(bch_codec.params, args.n)}")
     print(f"Watermark space: 2^{args.n} = {2**args.n:,} unique watermarks\n")
@@ -343,21 +358,13 @@ def main():
     )
 
     processed_count = 0
-    sentinels_received = 0
 
-    while True:
-        # Block until a result is available.
-        wait_start = time.time()
-        item = results_queue.get()
-        wait_time = time.time() - wait_start
+    # The workers' results are taken in the order of their prompts, not of their
+    # arrival, so that every file of a run is written in the same order whatever the
+    # number of cards (see ResultsInPromptOrder).
+    ordered_results = ResultsInPromptOrder(results_queue.get, num_active_workers)
+    for item, wait_time in ordered_results:
         queue_wait_times.append(wait_time)
-
-        # Sentinel: each worker sends None when done
-        if item is None:
-            sentinels_received += 1
-            if sentinels_received >= num_active_workers:
-                break
-            continue
 
         # Handle generation errors
         if not item['success']:
@@ -447,6 +454,7 @@ def main():
 
         # Record in DataFrame
         generations_df.loc[len(generations_df)] = {
+            "prompt_number": prompt_idx + 1,
             "watermark": int(watermark_int),
             "codeword": codeword_str,
             "decoded_codeword": decoded_codeword_str,
@@ -462,6 +470,9 @@ def main():
         processed_count += 1
 
     processing_progress.close()
+    if num_active_workers > 1:
+        print(f"Results that arrived ahead of their turn and were put back in prompt order: "
+              f"{ordered_results.arrived_early} of {processed_count}")
 
     for p in gpu_processes:
         p.join()
@@ -569,9 +580,23 @@ def main():
             "timestamp": timestamp,
             "seed": args.seed,
             "num_gpus": num_gpus,
+            # the cards' names: a text can differ between card types
+            "cards": [torch.cuda.get_device_name(i) for i in range(num_gpus)] if device == "cuda" else [],
+            # The environment that made the results: the image's names and id when
+            # started through docker/run.sh (None otherwise), the two packages the
+            # generated text depends on most, and a fingerprint of the code
+            # (see src/provenance.py; provenance.json in this folder has the command).
+            "image": os.environ.get("LLMWC_IMAGE"),
+            "versions": {
+                "torch": torch.__version__,
+                "transformers": package_version("transformers"),
+            },
+            "code": provenance.code_fingerprint(),
         },
         "model": {
             "name": args.model,
+            # the Hub commit of the model that was loaded
+            "revision": provenance.model_revision(decoder.tokenizer, args.model, paths.MODELS_CACHE_DIR),
             "device": device,
         },
         "dataset": {
@@ -579,6 +604,8 @@ def main():
             "config": dataset_subset,
             "split": dataset_split,
             "column": dataset_column,
+            # the Hub commit of the dataset that was loaded
+            "revision": dataset_info.get("revision"),
             "n_prompts": total_prompts,
         },
         "watermark": {

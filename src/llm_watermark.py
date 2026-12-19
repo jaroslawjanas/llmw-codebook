@@ -291,7 +291,19 @@ class LLMWatermarkEncoder(LLMWatermarkerBase):
         Returns:
             Trimmed past_key_values (same type as input)
         """
-        # Handle modern DynamicCache objects (transformers 4.36+)
+        # Cache objects of transformers 5 (and the last 4.x releases): a list of layers,
+        # each holding its own keys and values. A layer that keeps a fixed-size window,
+        # or one that is not filled yet, is left alone.
+        if hasattr(past_key_values, 'layers'):
+            for layer in past_key_values.layers:
+                k = getattr(layer, 'keys', None)
+                v = getattr(layer, 'values', None)
+                if k is not None and v is not None and k.shape[-2] > trim_amount:
+                    layer.keys = k[..., trim_amount:, :]
+                    layer.values = v[..., trim_amount:, :]
+            return past_key_values
+
+        # Handle DynamicCache objects of transformers 4.36 to 4.5x
         # These have key_cache and value_cache attributes as lists of tensors
         if hasattr(past_key_values, 'key_cache') and hasattr(past_key_values, 'value_cache'):
             # Trim in place by slicing each layer's tensors

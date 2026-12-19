@@ -1,0 +1,5 @@
+hf_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+# Copy this file to .hftoken and put your Hugging Face token on the first line
+# (https://huggingface.co/settings/tokens). Lines that start with # are ignored.
+# .hftoken is never committed. Gated models (the Llama ones) need a token of an
+# account that accepted their licence; public models need no token.

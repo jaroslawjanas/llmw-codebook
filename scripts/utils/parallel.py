@@ -33,6 +33,11 @@ def _init_worker(n: int, u: int, bch_m: Optional[int]) -> None:
     _worker_codec = BCHCodec(n=n, u=u, bch_m=bch_m)
 
 
+# Random samples per chunk when negatives are generated. It is fixed, so that the
+# samples do not depend on how many workers a machine has.
+NEGATIVE_CHUNK = 100
+
+
 # ---- Worker functions (module-level for pickling) ----
 
 def _negative_chunk_worker(args: tuple) -> list[int]:
@@ -40,13 +45,13 @@ def _negative_chunk_worker(args: tuple) -> list[int]:
     Process a chunk of random codeword decodes for FPR threshold estimation.
 
     Args:
-        args: (chunk_size, seed_entropy) where seed_entropy comes from SeedSequence
+        args: (chunk_size, seed_sequence): the chunk's own spawned SeedSequence
 
     Returns:
         List of bit_errors for this chunk
     """
-    chunk_size, seed_entropy = args
-    rng = np.random.default_rng(seed_entropy)
+    chunk_size, seed_sequence = args
+    rng = np.random.default_rng(seed_sequence)
 
     results = []
     for _ in range(chunk_size):
@@ -129,11 +134,10 @@ def generate_negative_bit_errors_parallel(
     """
     Parallel version of generate_negative_bit_errors.
 
-    Splits z samples into chunks distributed across pool workers.
-    Uses np.random.SeedSequence for proper deterministic seed derivation.
-
-    Note: Results differ from sequential version due to different RNG stream
-    partitioning, but are deterministic for a given (seed, workers) combination.
+    Splits z samples into chunks of NEGATIVE_CHUNK samples, each with a random
+    stream of its own, and hands the chunks to the pool's workers. The samples depend
+    on (seed, z) only: the number of workers changes how fast they are made, not
+    which ones.
 
     Args:
         pool: Initialized Pool with BCHCodec workers
@@ -144,19 +148,16 @@ def generate_negative_bit_errors_parallel(
     Returns:
         Array of bit_errors values
     """
-    num_workers = pool._processes
-    num_chunks = min(z, num_workers * 8)  # Fine granularity for smooth progress
-    chunk_size = z // num_chunks
-    remainder = z % num_chunks
+    sizes = [NEGATIVE_CHUNK] * (z // NEGATIVE_CHUNK)
+    if z % NEGATIVE_CHUNK:
+        sizes.append(z % NEGATIVE_CHUNK)
+    num_chunks = len(sizes)
 
-    # Derive deterministic child seeds
-    ss = np.random.SeedSequence(seed)
-    child_seeds = ss.spawn(num_chunks)
-
-    chunks = []
-    for i in range(num_chunks):
-        size = chunk_size + (1 if i < remainder else 0)
-        chunks.append((size, child_seeds[i].entropy))
+    # One independent stream per chunk. The spawned SeedSequence is passed on whole:
+    # its "entropy" alone is the parent's seed, the same for every chunk, and seeding
+    # with it made all chunks draw the same words.
+    child_seeds = np.random.SeedSequence(seed).spawn(num_chunks)
+    chunks = list(zip(sizes, child_seeds))
 
     all_errors = []
     for chunk_result in tqdm(

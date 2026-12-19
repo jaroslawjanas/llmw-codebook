@@ -18,6 +18,29 @@ def set_cache_dir(base_dir):
     DATASETS_CACHE_DIR = os.path.join(CACHE_DIR, "datasets")
     SCRIPTS_CACHE_DIR = os.path.join(CACHE_DIR, "scripts")
 
+def run_dir(explicit, default_name, parent=None):
+    """The folder a run writes its results to. It is created if it is missing.
+
+    explicit:     the value of --output-dir, or None. When given, it is the folder
+                  itself, so a later step can be told where the results are.
+    default_name: the folder's name otherwise. It carries a timestamp, so every
+                  run gets a folder of its own.
+    parent:       where default_name is created (default: OUTPUT_DIR).
+    """
+    if explicit:
+        folder = str(explicit)
+    else:
+        folder = os.path.join(OUTPUT_DIR if parent is None else str(parent), default_name)
+    os.makedirs(folder, exist_ok=True)
+    # Every results folder gets a provenance.json: the command, the environment and a
+    # fingerprint of the code. It must never stop a run.
+    try:
+        from src import provenance
+        provenance.write(folder)
+    except Exception:
+        pass
+    return folder
+
 def ensure_directories():
     os.makedirs(CACHE_DIR, exist_ok=True)
     os.makedirs(MODELS_CACHE_DIR, exist_ok=True)

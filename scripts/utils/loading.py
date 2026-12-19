@@ -8,6 +8,12 @@ from pathlib import Path
 import pandas as pd
 
 
+# The bit strings in generations.csv are read as text on purpose. Left to guess, pandas 3
+# takes a column of long digit strings for integers and drops their leading zeros, which
+# shortens every codeword that starts with a 0. (pandas 2 keeps them as text either way.)
+BIT_STRING_COLUMNS = {"codeword": str, "decoded_codeword": str}
+
+
 def _get_default_output_dir() -> Path:
     """Get the default output directory relative to project root."""
     return Path(__file__).parent.parent.parent / "output"
@@ -107,7 +113,7 @@ def load_experiment(experiment_dir: Path | str) -> dict:
     except json.JSONDecodeError as e:
         raise ValueError(f"Malformed config.json in {experiment_dir}: {e}")
 
-    generations = pd.read_csv(generations_path)
+    generations = pd.read_csv(generations_path, dtype=BIT_STRING_COLUMNS)
 
     return {
         "config": config,
