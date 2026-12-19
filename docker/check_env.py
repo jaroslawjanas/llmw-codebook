@@ -1,0 +1,357 @@
+"""Python side of docker/check.sh: is the environment complete, and does it give the paper's values?
+
+    python docker/check_env.py card              torch sees the cards given to the container and can compute on each
+    python docker/check_env.py packages          the packages the code imports are there; prints their versions
+    python docker/check_env.py reference         BCH codewords equal the stored ones, and errors are corrected
+    python docker/check_env.py paper-row         a text of a paper run is read back to the bits stored with it (needs a card)
+    python docker/check_env.py order             the workers' results are handed on in the order of their prompts
+    python docker/check_env.py outputs [--files-only] DIR ...
+                                                 each folder is a complete run of main.py, and every payload in it
+                                                 was recovered (--files-only: not the payloads)
+
+Not part of docker/check.sh:
+
+    python docker/check_env.py record            write docker/fixtures/reference.json
+
+`record` belongs to an environment that is known to be right, never to a new one:
+the file it writes is what every later environment is compared with. The values in
+the repository were recorded in the environment this branch was written for
+(torch 2.5.1, transformers 4.51.3, galois 0.4.6), which also reads the paper's
+runs back correctly.
+
+Why these checks. A watermark can only be read by an environment that draws the
+same green lists and computes the same BCH codewords as the one that wrote it.
+The green lists come from torch.randperm and the codewords from galois, so a new
+version of either could silently change them. `paper-row` and `reference` would
+then fail.
+"""
+import hashlib
+import json
+import os
+import platform
+import sys
+import tempfile
+
+import numpy as np
+import torch
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, REPO)
+os.chdir(REPO)  # the code's cache/ and output/ are relative to the repository root
+
+FIXTURES = os.path.join(REPO, "docker", "fixtures")
+REFERENCE = os.path.join(FIXTURES, "reference.json")
+PAPER_ROW = os.path.join(FIXTURES, "paper_row.json")
+
+# Payload and codeword lengths whose codewords are stored: (n, u). Between them
+# they use a BCH code whole (u = 127), shortened (u = 200), and shortened with
+# padding bits added (u = 100).
+SHAPES = ((16, 127), (24, 127), (24, 100), (24, 200))
+PAYLOADS_PER_SHAPE = 6
+
+
+def _fixture(path):
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def _write_json(path, data):
+    """One line per value and every list on one line, so a changed value is one changed line."""
+    def text(value, depth):
+        if isinstance(value, dict):
+            pad = " " * depth
+            body = ",\n".join(f"{pad} {json.dumps(k)}: {text(v, depth + 1)}" for k, v in value.items())
+            return "{\n" + body + "\n" + pad + "}"
+        return json.dumps(value)
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        f.write(text(data, 0) + "\n")
+
+
+def _draws(tag, count, below):
+    """`count` integers in [0, below): the same on every machine and with every package version."""
+    out, i = [], 0
+    while len(out) < count:
+        digest = hashlib.sha256(f"{tag}:{i}".encode()).digest()
+        out.extend(int.from_bytes(digest[j:j + 8], "big") % below for j in range(0, 32, 8))
+        i += 1
+    return out[:count]
+
+
+def _bits(array):
+    return "".join(map(str, np.asarray(array, dtype=np.uint8).tolist()))
+
+
+def _codewords():
+    """For every shape: the BCH code the selection picks, and the codewords of a few payloads."""
+    from src.bch_codec import BCHCodec
+    out = {}
+    for n, u in SHAPES:
+        codec = BCHCodec(n=n, u=u)
+        p = codec.params
+        payloads = [0, 1, 2 ** n - 1] + _draws(f"payload-n{n}-u{u}", PAYLOADS_PER_SHAPE - 3, 2 ** n)
+        out[f"n{n}_u{u}"] = {
+            "code": {"m": p.m, "n0": p.n0, "k": p.k, "t": p.t, "padding": p.padding, "shortening": p.shortening},
+            "payloads": payloads,
+            "codewords": [_bits(codec.encode_int(payload)) for payload in payloads],
+        }
+    return out
+
+
+def _versions():
+    from importlib.metadata import PackageNotFoundError, version
+    out = {"python": platform.python_version()}
+    for name in ("torch", "transformers", "tokenizers", "huggingface_hub", "safetensors", "accelerate", "datasets",
+                 "numpy", "scipy", "pandas", "sentencepiece", "protobuf", "faiss-cpu", "numba", "llvmlite", "galois",
+                 "rapidfuzz", "matplotlib", "seaborn"):
+        try:
+            out[name] = version(name)
+        except PackageNotFoundError:
+            pass
+    return out
+
+
+# ---------------------------------------------------------------------------
+# the checks
+# ---------------------------------------------------------------------------
+
+def card():
+    print("python", platform.python_version(), "| torch", torch.__version__, "| built for CUDA", torch.version.cuda)
+    assert torch.cuda.is_available(), "torch does not see a card (was the container started with --gpu N?)"
+    # the container sees exactly the cards --gpu named, numbered from 0
+    n = torch.cuda.device_count()
+    print(f"cards visible in this container: {n}")
+    for i in range(n):
+        cap = torch.cuda.get_device_capability(i)
+        mem = torch.cuda.get_device_properties(i).total_memory / 2 ** 30
+        print(f"card {i}: {torch.cuda.get_device_name(i)} | {mem:.0f} GB | sm_{cap[0]}{cap[1]}")
+        # plain float32: every card can do it, old ones included
+        x = torch.randn(1024, 1024, device=f"cuda:{i}")
+        y = x @ x
+        assert torch.isfinite(y).all(), f"a matrix product on card {i} gave non-finite values"
+    print("a matrix product runs on every visible card")
+
+
+def _lock_differences():
+    """Where the installed packages differ from docker/pip-lock.txt ([] if nowhere)."""
+    import re
+    from importlib.metadata import distributions
+
+    def norm(name):
+        return re.sub(r"[-_.]+", "-", name).lower()
+
+    with open(os.path.join(REPO, "docker", "pip-lock.txt"), encoding="utf-8") as f:
+        pairs = [line.strip().split("==", 1) for line in f if line.strip() and not line.startswith("#")]
+    locked = {norm(name): version for name, version in pairs}
+    installed = {norm(dist.metadata["Name"]): dist.version for dist in distributions()}
+    # "pip freeze" leaves out pip itself and, depending on its version, a few packaging tools
+    for name in ("pip", "setuptools", "wheel", "distribute"):
+        if name not in locked:
+            installed.pop(name, None)
+    return sorted(f"{name}: installed {installed.get(name, 'no')}, lock {locked.get(name, 'no')}"
+                  for name in set(locked) | set(installed) if locked.get(name) != installed.get(name))
+
+
+def _compare_with_lock():
+    # The lock describes the image. Elsewhere (a conda environment) other versions are expected.
+    if not os.environ.get("LLMWC_IMAGE"):
+        print("(not started through docker/run.sh: the packages are not compared with docker/pip-lock.txt)")
+        return
+    differences = _lock_differences()
+    assert not differences, (
+        "this image does not hold the versions of docker/pip-lock.txt (rebuild it: docker/build.sh): "
+        + "; ".join(differences[:8]))
+    print("every installed package has the version docker/pip-lock.txt gives it")
+
+
+def packages():
+    for name, value in _versions().items():
+        print(f"{name:16s} {value}")
+    _compare_with_lock()
+    import src.bch_codec, src.bch_params, src.llm_watermark, src.model_formatters, src.paths, src.utils  # noqa: F401
+    import scripts.utils.loading, scripts.utils.parallel  # noqa: F401
+    print("the src and scripts packages import (galois included)")
+
+
+def _loader_keeps_bit_strings():
+    """The scripts' loader returns the bit strings of a results file exactly as written.
+
+    The strings here start with zeros: a reader that takes them for numbers drops those.
+    """
+    from scripts.utils.loading import load_experiment
+    rows = [("00000" + "1" * 95, "00" + "10" * 49), ("1" + "0" * 99, "0" + "1" * 99)]
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
+        with open(os.path.join(folder, "config.json"), "w", encoding="utf-8") as f:
+            json.dump({}, f)
+        with open(os.path.join(folder, "generations.csv"), "w", encoding="utf-8", newline="") as f:
+            f.write("codeword,watermark,decoded_codeword\n")
+            f.writelines(f"{sent},{i},{read}\n" for i, (sent, read) in enumerate(rows))
+        table = load_experiment(folder)["generations"]
+    got = [(str(sent), str(read)) for sent, read in zip(table["codeword"], table["decoded_codeword"])]
+    assert got == rows, (
+        "the scripts' loader changes the bit strings of a results file (leading zeros lost?): "
+        f"lengths read {[(len(a), len(b)) for a, b in got]}, written {[(len(a), len(b)) for a, b in rows]}")
+    print("  result files: bit strings that start with zeros are read back unchanged")
+
+
+def _decode_is_fast():
+    """A decode takes milliseconds, and galois runs in one Numba thread (see src/bch_codec.py).
+
+    With one thread per core, a single decode took 2.9 s on a 16-core machine shared with
+    other jobs, against 0.4 ms. The limit here is far above a normal decode on any machine
+    and far below that slowdown.
+    """
+    import time
+    import numba
+    from src.bch_codec import BCHCodec
+    codec = BCHCodec(n=24, u=127)
+    word = codec.encode_int(123456)
+    codec.decode_int(word)                      # the first call compiles
+    times = []
+    for _ in range(20):
+        start = time.perf_counter()
+        codec.decode_int(word)
+        times.append(time.perf_counter() - start)
+    median = sorted(times)[len(times) // 2]
+    assert numba.get_num_threads() == 1, f"galois runs with {numba.get_num_threads()} Numba threads, not with 1"
+    assert median < 0.1, f"a BCH decode takes {1000 * median:.0f} ms (a normal one takes about 1 ms)"
+    print(f"  a decode takes {1000 * median:.2f} ms, in one Numba thread")
+
+
+def reference():
+    from src.bch_codec import BCHCodec
+    stored = _fixture(REFERENCE)["codewords"]
+    got = _codewords()
+    for shape, want in stored.items():
+        assert got[shape]["code"] == want["code"], (
+            f"{shape}: another BCH code is selected: {got[shape]['code']}, stored {want['code']}")
+        assert got[shape]["codewords"] == want["codewords"], (
+            f"{shape}: the codewords differ from the stored ones, so a text watermarked before could not be read here")
+        print(f"  {shape}: code {want['code']}, {len(want['codewords'])} codewords as stored")
+
+    # every pattern of up to t wrong bits is corrected: try t of them
+    for n, u in SHAPES:
+        codec = BCHCodec(n=n, u=u)
+        t = codec.params.t
+        payload = stored[f"n{n}_u{u}"]["payloads"][-1]
+        received = codec.encode_int(payload).copy()
+        # only positions the code protects: padding bits carry no information
+        protected = u - codec.params.padding
+        for position in sorted(set(_draws(f"error-n{n}-u{u}", 4 * t, protected)))[:t]:
+            received[position] ^= 1
+        recovered, _ = codec.decode_int(received)
+        assert recovered == payload, f"n{n}_u{u}: {t} wrong bits were not corrected"
+    print("  wrong bits up to each code's limit are corrected")
+
+    # the paper's own text: its payload gives the stored codeword, and the bits read from it decode as stored
+    row = _fixture(PAPER_ROW)
+    codec = BCHCodec(n=row["n"], u=row["u"])
+    assert _bits(codec.encode_int(row["watermark"])) == row["codeword"], "the stored payload gives another codeword"
+    recovered, bit_errors = codec.decode_int([int(b) for b in row["decoded_codeword"]])
+    assert (recovered, int(bit_errors)) == (row["recovered_watermark"], row["bit_errors"]), (
+        f"the stored bits decode to payload {recovered} with {bit_errors} wrong bits; "
+        f"stored: {row['recovered_watermark']} with {row['bit_errors']}")
+    print(f"  the paper's text: payload {recovered} recovered, {bit_errors} wrong bits corrected, as stored")
+    _loader_keeps_bit_strings()
+    _decode_is_fast()
+
+
+def paper_row():
+    from src.llm_watermark import LLMWatermarkDecoder
+    row = _fixture(PAPER_ROW)
+    assert torch.cuda.is_available(), "this check needs a card: the paper's runs drew their green lists on one"
+    # The decoder without its tokenizer (the model is gated): the token ids are stored,
+    # so only the green lists are needed, and they depend on these values alone.
+    decoder = object.__new__(LLMWatermarkDecoder)
+    decoder.secret_key = row["secret_key"]
+    decoder.green_list_fraction = row["green_fraction"]
+    decoder.vocab_size = row["vocab_size"]
+    decoder.u = row["u"]
+    decoder.device = "cuda"
+    bits, _, _ = decoder.decode(row["decoded_token_ids"])
+    got = "".join(map(str, bits))
+    want = row["decoded_codeword"]
+    agreement = sum(a == b for a, b in zip(got, want)) / len(want)
+    assert got == want, (
+        f"the stored text reads back differently: {agreement:.3f} of the bits agree (about 0.5 means the green "
+        f"lists here are unrelated to the paper's, so this environment cannot read the paper's watermarks)")
+    print(f"  {row['source']}")
+    print(f"  all {len(want)} bits read back as stored")
+
+
+def order():
+    """The generation workers' results are handed on by prompt number, whatever order they arrive in."""
+    import random
+    from src.utils import ResultsInPromptOrder
+    rng = random.Random(0)
+    held = 0
+    for trial in range(200):
+        prompts, workers = rng.randint(1, 60), rng.randint(1, 4)
+        lost = set(rng.sample(range(prompts), min(prompts, 2))) if trial % 4 == 0 else set()
+        # main.py deals the prompts out to its workers in turn; each worker keeps its own order
+        lanes = [[i for i in range(prompts) if i % workers == w] for w in range(workers)]
+        arrivals = []
+        while any(lanes):
+            lane = rng.choice([lane for lane in lanes if lane])
+            index = lane.pop(0)
+            if index not in lost:
+                arrivals.append({"prompt_idx": index})
+        arrivals += [None] * workers
+        stream = iter(arrivals)
+        results = ResultsInPromptOrder(lambda: next(stream), workers)
+        got = [item["prompt_idx"] for item, _ in results]
+        assert got == sorted(set(range(prompts)) - lost), f"trial {trial}: the results came out as {got}"
+        held += results.arrived_early
+    assert held > 0, "no result ever arrived early, so the test showed nothing"
+    print(f"  200 random arrival orders from 1 to 4 workers, some with lost prompts: all handed on in prompt order "
+          f"({held} early arrivals held back)")
+
+
+def outputs(*folders):
+    import csv
+    files_only = "--files-only" in folders
+    folders = [folder for folder in folders if folder != "--files-only"]
+    assert folders, "name at least one run folder"
+    csv.field_size_limit(10 ** 9)
+    for folder in folders:
+        for name in ("config.json", "results.txt", "generations.csv"):
+            assert os.path.isfile(os.path.join(folder, name)), f"{folder}: {name} is missing"
+        with open(os.path.join(folder, "generations.csv"), newline="", encoding="utf-8") as f:
+            rows = list(csv.DictReader(f))
+        assert rows, f"{folder}: generations.csv has no rows"
+        if "prompt_number" in rows[0]:
+            numbers = [int(row["prompt_number"]) for row in rows]
+            assert numbers == sorted(set(numbers)), f"{folder}: generations.csv is not in the order of the prompts"
+        # the scripts read this file through pandas: it must give them the same bit strings
+        from scripts.utils.loading import load_experiment
+        table = load_experiment(folder)["generations"]
+        for column in ("codeword", "decoded_codeword"):
+            assert [str(value) for value in table[column]] == [row[column] for row in rows], (
+                f"{folder}: the scripts' loader changes the column {column}")
+        config = _fixture(os.path.join(folder, "config.json"))
+        matched = sum(row.get("successful_watermark") == "True" for row in rows)
+        print(f"  {folder}: {len(rows)} texts, {matched} recovered, BCH code {config['bch']}")
+        # a text that ended before u tokens is left out of the file, so fewer rows than prompts is normal
+        assert files_only or matched == len(rows), (
+            f"{folder}: the payload of {len(rows) - matched} text(s) was not recovered")
+
+
+def record(*flags):
+    if os.path.exists(REFERENCE) and "--overwrite" not in flags:
+        sys.exit(f"{REFERENCE} exists. It is the reference every environment is compared with; "
+                 f"to replace it on purpose: record --overwrite")
+    data = {
+        "about": "Reference values for docker/check_env.py. Written by its record command; see that file.",
+        "recorded_with": _versions(),
+        "codewords": _codewords(),
+    }
+    os.makedirs(FIXTURES, exist_ok=True)
+    _write_json(REFERENCE, data)
+    print(f"wrote {REFERENCE}")
+
+
+if __name__ == "__main__":
+    checks = {"card": card, "packages": packages, "reference": reference, "paper-row": paper_row,
+              "order": order, "outputs": outputs, "record": record}
+    if len(sys.argv) < 2 or sys.argv[1] not in checks:
+        sys.exit(__doc__)
+    checks[sys.argv[1]](*sys.argv[2:])
