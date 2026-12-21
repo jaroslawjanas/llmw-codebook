@@ -278,6 +278,9 @@ def main():
     properly_encoded_tokens = 0         # Across full-length generations only
     total_tokens_generated = 0          # Across full-length generations only
     total_ti_corrections = 0            # TI correction resamples across all generations
+    total_ti_unresolved = 0             # Texts in which the TI correction found no token that round-trips
+    texts_read_back_differently = 0     # Texts whose tokens, read back from the text, are not the generated ones
+    short_generations = []              # Texts that ended before u tokens: saved, not scored
     bch_decode_times = []
     queue_wait_times = []               # Time spent waiting for GPU queue
     generation_times = []               # Per-prompt generation time (from GPU worker)
@@ -393,10 +396,24 @@ def main():
             print(f"{'_'*14}\n")
 
 
-        # Skip watermark recovery if generated text is shorter than codeword length
+        # Skip watermark recovery if generated text is shorter than codeword length.
+        # The text and what the decoder reads from it are kept in short_generations.csv,
+        # so that a later analysis can decide what a text of this kind counts as.
         if len(generated_ids) < args.u:
             if args.verbose:
                 print(f"Skipping watermark recovery for prompt {prompt_idx + 1}: generated {len(generated_ids)} tokens < {args.u} codeword length")
+            short_bits, _, short_token_ids = decoder.decode(generated_ids if args.bypass_tokenization else generated_text)
+            short_generations.append({
+                "prompt_number": prompt_idx + 1,
+                "prompt_text": prompt,
+                "codeword": ''.join(map(str, codeword)),
+                "watermark": int(watermark_int),
+                "tokens_generated": len(generated_ids),
+                "decoded_codeword": ''.join(map(str, short_bits)),
+                "generated_token_ids": generated_ids,
+                "decoded_token_ids": short_token_ids,
+                "generated_text": generated_text,
+            })
             processing_progress.update(1)
             processed_count += 1
             continue
@@ -409,11 +426,14 @@ def main():
             decoded_codeword, decoded_tokens_length, decoded_token_ids = decoder.decode(generated_ids)
         else:
             decoded_codeword, decoded_tokens_length, decoded_token_ids = decoder.decode(generated_text)
+        if list(decoded_token_ids) != list(generated_ids):
+            texts_read_back_differently += 1
 
         # Accumulate properly encoded token stats for full-length generations
         properly_encoded_tokens += generation_statistics.get("properly_encoded_tokens", 0)
         total_tokens_generated += generation_statistics.get("total_tokens_generated", 0)
         total_ti_corrections += generation_statistics.get("ti_correction_count", 0)
+        total_ti_unresolved += generation_statistics.get("ti_unresolved", 0)
 
         # Append to generations.txt for full-length generations
         try:
@@ -530,6 +550,9 @@ def main():
             pct_proper = 0.0
         f.write(f"Properly encoded tokens: {properly_encoded_tokens} / {total_tokens_generated} ({pct_proper:.2f}%)\n")
         f.write(f"TI corrections: {total_ti_corrections}\n")
+        f.write(f"Texts with a token the TI correction could not resolve: {total_ti_unresolved}\n")
+        f.write(f"Texts read back as other tokens than generated: {texts_read_back_differently} out of {full_generation_prompts}\n")
+        f.write(f"Texts shorter than u tokens (in short_generations.csv, not scored): {len(short_generations)}\n")
 
         f.write("\n")
 
@@ -574,6 +597,16 @@ def main():
     except Exception as e:
         print(f"Warning: Failed to save CSV: {e}")
 
+    # Texts that ended before u tokens, in the order of the prompts. Written also when
+    # there are none, so that an empty file says "none" and a missing one "older run".
+    short_columns = ["prompt_number", "prompt_text", "codeword", "watermark", "tokens_generated",
+                     "decoded_codeword", "generated_token_ids", "decoded_token_ids", "generated_text"]
+    try:
+        pd.DataFrame(short_generations, columns=short_columns).to_csv(
+            os.path.join(output_dir, "short_generations.csv"), index=False)
+    except Exception as e:
+        print(f"Warning: Failed to save short_generations.csv: {e}")
+
     # Save config.json with experiment parameters
     config = {
         "experiment": {
@@ -615,6 +648,10 @@ def main():
             "green_fraction": args.green_fraction,
             "bias": args.bias,
             "ti_correction": not args.skip_ti_correction,
+            # what the TI correction compares after the round trip through text:
+            # "token_ids" since 2026-12; runs without this entry compared the token count only.
+            # None when the correction is switched off.
+            "ti_check": None if args.skip_ti_correction else "token_ids",
         },
         "bch": {
             "m": bch_codec.params.m,

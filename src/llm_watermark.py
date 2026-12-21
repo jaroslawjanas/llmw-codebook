@@ -181,6 +181,7 @@ class LLMWatermarkEncoder(LLMWatermarkerBase):
         self.temperature = temperature
         self.hash_window = hash_window
         self.ti_correction = ti_correction
+        self._ti_gave_up = False
 
         # Load model (tokenizer already loaded by base class)
         self._load_model()
@@ -217,10 +218,17 @@ class LLMWatermarkEncoder(LLMWatermarkerBase):
             self.model.to(self.device)
 
     def _check_token_consistency(self, generated_ids: List[int]) -> bool:
-        """Check if token list survives a decode→encode round-trip with same length."""
+        """True if the tokens come back unchanged after a decode→encode round trip.
+
+        The decoder is given text, not token IDs. It reads one bit from every token it
+        finds, with a vocabulary split that depends on the token before. So the IDs
+        themselves have to survive the round trip; the same number of tokens is not
+        enough. "re" + "cord" and "rec" + "ord" are two tokens each, yet the decoder
+        would read their bits from other tokens than the ones the bits were put into.
+        """
         text = self.tokenizer.decode(generated_ids, skip_special_tokens=True)
         retokenized = self.tokenizer.encode(text, add_special_tokens=False)
-        return len(retokenized) == len(generated_ids)
+        return list(retokenized) == list(generated_ids)
 
     def _sample_token(
         self,
@@ -237,6 +245,7 @@ class LLMWatermarkEncoder(LLMWatermarkerBase):
         excluded_tokens: set = set()
         max_retries = 100
         token_id: int = 0
+        first_choice: Optional[int] = None
 
         for _ in range(max_retries):
             if excluded_tokens:
@@ -259,14 +268,22 @@ class LLMWatermarkEncoder(LLMWatermarkerBase):
 
             all_ids.append(token_id)
 
-            if not self.ti_correction or self._check_token_consistency(all_ids[prompt_length:]):
+            if (not self.ti_correction or self._ti_gave_up
+                    or self._check_token_consistency(all_ids[prompt_length:])):
                 return token_id, len(excluded_tokens)
 
             # Inconsistent — remove and retry
             all_ids.pop()
             excluded_tokens.add(token_id)
+            if first_choice is None:
+                first_choice = token_id
 
-        # Max retries exhausted — keep last token
+        # No candidate passed. Keep the first one, the model's own choice, not the last
+        # and least likely, and stop correcting this text: with one token in it that does
+        # not round-trip, every later check would fail too and cost max_retries tries per
+        # token. The text is counted as unresolved in the statistics.
+        self._ti_gave_up = True
+        token_id = first_choice if first_choice is not None else token_id
         all_ids.append(token_id)
         return token_id, len(excluded_tokens)
 
@@ -438,6 +455,7 @@ class LLMWatermarkEncoder(LLMWatermarkerBase):
         red_tokens_selected = 0
         properly_encoded_tokens = 0
         ti_correction_count = 0
+        self._ti_gave_up = False  # set by _sample_token when no candidate token round-trips
 
         # Generate u tokens, one per bit in the codeword
         for bit_idx in range(self.u):
@@ -535,7 +553,9 @@ class LLMWatermarkEncoder(LLMWatermarkerBase):
             "total_tokens_generated": tokens_generated,
             "green_ratio": green_tokens_selected / (green_tokens_selected + red_tokens_selected + 1e-10),
             "properly_encoded_tokens": properly_encoded_tokens,
-            "ti_correction_count": ti_correction_count
+            "ti_correction_count": ti_correction_count,
+            # 1 if the TI correction found no token that round-trips at some position
+            "ti_unresolved": int(self._ti_gave_up),
         }
 
         return full_text, generated_text, generated_ids, formatted_prompt, statistics
