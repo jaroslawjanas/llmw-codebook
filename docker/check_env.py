@@ -16,6 +16,10 @@
 
     python docker/check_env.py rules [cpu]       the evaluation rules (Wilson, threshold at most the target, outcomes)
                                                  and the runner-up distance of every search back end
+    python docker/check_env.py weighted [cpu]    the weighted Levenshtein decoder: the revision plan's example, lambda = 1
+                                                 equal to today's decoder distance for distance, and the banded search
+                                                 equal to a full table at u = 127 (Numba, and Triton on the card)
+    python docker/check_env.py choose DIR        an output of scripts/choose_indel_cost.py agrees with itself
     python docker/check_env.py unwatermarked LONG SHORT
                                                  two runs without a watermark, with other n and u: the shorter one's
                                                  texts and reads are the start of the longer one's
@@ -756,6 +760,118 @@ def rules(device="cuda"):
           f"(single and batch; {ties} of {len(queries)} Levenshtein queries tie)")
 
 
+def _weighted_table(read, codes, ind):
+    """A plain weighted Levenshtein table (no band) of one read against every codeword, in half-steps."""
+    prev = np.tile(np.arange(codes.shape[1] + 1, dtype=np.int64) * ind, (codes.shape[0], 1))
+    for i in range(1, len(read) + 1):
+        step = np.minimum(prev[:, :-1] + np.where(codes == read[i - 1], 0, 2), prev[:, 1:] + ind)
+        cur = np.empty_like(prev)
+        cur[:, 0] = i * ind
+        for j in range(1, codes.shape[1] + 1):
+            cur[:, j] = np.minimum(step[:, j - 1], cur[:, j - 1] + ind)
+        prev = cur
+    return prev[:, -1]
+
+
+def weighted(device="cuda"):
+    """The weighted Levenshtein decoder: the plan's example, λ = 1 equal to today's decoder, and the band exact."""
+    from rapidfuzz.distance import Levenshtein
+    from src.codebooks import CodebookBase, CodebookLevenshtein, CodebookWeightedLevenshtein
+    from src.codebooks.weighted_levenshtein import indel_half_steps, weighted_distance_pair
+
+    # 1. The revision plan's example (page 4): the read 010101 against A = 101010 and B = 100001.
+    bits = lambda text: np.array([int(c) for c in text], dtype=np.uint8)
+    for cost, a, b in ((1, 2, 3), (1.5, 3, 3), (2, 4, 3)):
+        got = (weighted_distance_pair(bits("010101"), bits("101010"), cost) / 2,
+               weighted_distance_pair(bits("010101"), bits("100001"), cost) / 2)
+        assert got == (a, b), f"lambda = {cost}: A costs {got[0]} and B {got[1]}; the plan gives {a} and {b}"
+    print("  the plan's example: A costs 2, 3 and 4 at lambda = 1, 1.5 and 2, B costs 3")
+
+    backends = [("Numba", lambda base, cost, band: CodebookWeightedLevenshtein(base, cost, band_at_unit_cost=band))]
+    if device == "cuda":
+        from src.codebooks import CodebookWeightedLevenshteinTriton
+        backends.append(("Triton", lambda base, cost, band: CodebookWeightedLevenshteinTriton(
+            base, cost, device="cuda:0", band_at_unit_cost=band)))
+    rng = np.random.default_rng(11)
+
+    # 2. λ = 1 through the banded table (not the shortcut to the standard search) is today's
+    #    decoder: twice the standard distance, for every codeword, and the same search results.
+    base = CodebookBase(n=SEARCH_N, u=24, secret_key=KEY, generator_cls=_generator("linear"), generator_kwargs={})
+    codes = ["".join(map(str, base.get_codeword_by_index(i))) for i in range(2 ** SEARCH_N)]
+    myers = CodebookLevenshtein(base)
+    queries = [rng.integers(0, 2, int(rng.integers(18, 33)), dtype=np.uint8) for _ in range(12)]
+    for name, make in backends:
+        search = make(base, 1, True)
+        for q in queries:
+            text = "".join(map(str, q))
+            expected = np.array([2 * Levenshtein.distance(text, c) for c in codes])
+            assert np.array_equal(search.band_distances(q, bound=10 ** 6), expected), (
+                f"{name}: at lambda = 1 a distance differs from twice the standard one")
+            _, wm, d, r = search.find_closest_match_with_runner_up(q)
+            _, _, d1, r1 = myers.find_closest_match_with_runner_up(q)
+            assert (d, r) == (2 * d1, 2 * r1) and expected[wm] == d, f"{name}: at lambda = 1 the search differs from Myers'"
+    print(f"  lambda = 1 through the band = twice today's decoder for every codeword, and the same search "
+          f"({', '.join(b[0] for b in backends)}; {len(queries)} reads of 18 to 32 bits, n={SEARCH_N}, u=24)")
+
+    # 3. At the paper's length the band is narrow: the search must still equal a full table.
+    #    Reads: random ones, and codewords with flipped bits, a shift, or another length.
+    base = CodebookBase(n=12, u=127, secret_key=KEY, generator_cls=_generator("linear"), generator_kwargs={})
+    codes = np.stack([base.get_codeword_by_index(i).astype(np.uint8) for i in range(2 ** 12)])
+    reads = []
+    for t in range(8):
+        if t % 4 == 0:
+            reads.append(rng.integers(0, 2, 127, dtype=np.uint8))
+            continue
+        c = codes[int(rng.integers(0, len(codes)))].copy()
+        c[rng.choice(127, 10, replace=False)] ^= 1
+        if t % 4 == 2:
+            p = int(rng.integers(0, 40))
+            c = np.concatenate([c[:p], c[p + 1:], rng.integers(0, 2, 1, dtype=np.uint8)])
+        if t % 4 == 3:
+            c = c[:120] if t < 4 else np.concatenate([c, rng.integers(0, 2, 6, dtype=np.uint8)])
+        reads.append(c)
+    widths = []
+    for cost in (1, 1.5, 2, 3):
+        tables = [_weighted_table(r, codes, indel_half_steps(cost)) for r in reads]
+        for name, make in backends:
+            search = make(base, cost, True)
+            for r, table in zip(reads, tables):
+                ordered = np.sort(table)
+                _, wm, d, ru = search.find_closest_match_with_runner_up(r)
+                assert (d, ru) == (ordered[0], ordered[1]) and table[wm] == d, (
+                    f"{name}, lambda = {cost}, a read of {len(r)} bits: found ({d}, {ru}), the full table "
+                    f"({ordered[0]}, {ordered[1]})")
+                widths.append(search.last_band[1])
+    print(f"  the banded search = a full table at u=127 (n=12; lambda = 1, 1.5, 2, 3; {len(reads)} reads of "
+          f"120 to 133 bits); the band had {min(widths)} to {max(widths)} of up to 255 diagonals")
+
+
+def choose(folder):
+    """An output of scripts/choose_indel_cost.py agrees with itself."""
+    summary = _fixture(os.path.join(folder, "results.json"))
+    decoders, results = summary["decoders"], summary["results"]
+    assert summary["chosen"]["decoder"] in decoders, "the chosen decoder is not one of the decoders"
+    scores = summary["validation_scores"]
+    best = max(scores.values(), key=lambda s: s["mean_correct"])["mean_correct"]
+    assert summary["chosen"]["mean_correct"] == best, "the chosen weight does not have the best validation share"
+    settings = set()
+    for name in decoders:
+        for setting, entry in results[name].items():
+            settings.add(setting)
+            for fold in ("validation", "held_out"):
+                for label in ("at_threshold", "no_threshold"):
+                    c = entry[fold][label]
+                    assert c["correct"]["k"] + c["wrong"]["k"] + c["rejected"]["k"] == c["scored"], (
+                        f"{name}, {setting}, {fold}, {label}: the three outcomes do not add up")
+            fpr = entry["calibration"]["calibration_fpr"]
+            assert fpr["k"] <= summary["fpr_target"] * fpr["n"] + 1e-9, f"{name}, {setting}: calibration FPR above the target"
+    import pandas as pd
+    texts = pd.read_csv(os.path.join(folder, "texts.csv"))
+    assert set(texts["decoder"]) == set(decoders) and set(texts["setting"]) == settings, "texts.csv misses a decoder or a setting"
+    print(f"  {len(decoders)} decoders x {len(settings)} settings: the outcomes add up, every calibration FPR is at most "
+          f"the target, and the chosen weight ({summary['chosen']['indel_cost']:g}) has the best validation share")
+
+
 def unwatermarked(long_dir, short_dir):
     """Two runs without a watermark, with other n and u: the shorter one's texts and reads are the start of the longer one's."""
     import csv
@@ -837,7 +953,7 @@ if __name__ == "__main__":
     checks = {"card": card, "packages": packages, "reference": reference, "paper-row": paper_row, "search": search,
               "order": order, "outputs": outputs, "attacks": attacks, "paper-codebook": paper_codebook,
               "paper-texts": paper_texts, "rules": rules, "unwatermarked": unwatermarked,
-              "matchrate": matchrate, "attack-outcomes": attack_outcomes,
+              "matchrate": matchrate, "attack-outcomes": attack_outcomes, "weighted": weighted, "choose": choose,
               "datasets": datasets, "record": record}
     if len(sys.argv) < 2 or sys.argv[1] not in checks:
         sys.exit(__doc__)

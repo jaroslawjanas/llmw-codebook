@@ -36,7 +36,12 @@
 #     reads the same first bits, so one such run serves every payload size;
 #   - matchrate_at_fpr.py, auroc.py and attack_robustness.py --negatives set
 #     their thresholds from those texts and from random bits, and their numbers
-#     agree with each other.
+#     agree with each other;
+#   - the weighted Levenshtein decoder (insertions and deletions cost lambda): the
+#     revision plan's example, lambda = 1 equal to today's decoder for every
+#     codeword, and its banded search equal to a full table at u = 127; it finds
+#     the payloads of the first run, and choose_indel_cost.py picks lambda from the
+#     unedited and attacked texts with consistent numbers.
 #
 # The model (facebook/opt-125m, 250 MB) is downloaded once into cache/models. It
 # needs no access token. The runs are written to output/_check/ and replaced by
@@ -88,9 +93,13 @@ model=(--model facebook/opt-125m --n 10 --u 100 --dataset docker/fixtures/prompt
 if [ "$device" = cuda ]; then
     cuda=()
     second_distance=levenshtein-triton
+    weighted_distance=wlev-2-triton
+    choose_backend=()
 else
     cuda=(--no-cuda)
     second_distance=levenshtein
+    weighted_distance=wlev-2
+    choose_backend=(--cpu)
 fi
 step 20 "main.py: watermark four prompts and find the payloads (Hamming)" \
     python main.py "${model[@]}" "${cuda[@]}" --distance hamming --output-dir "$out/hamming"
@@ -145,6 +154,21 @@ step 5 "attack_robustness.py: the saved attacks, with thresholds from the attack
         --output-dir "$out/attack_outcomes"
 step 5 "the attack outcomes agree with themselves" \
     python docker/check_env.py attack-outcomes "$out/attack_outcomes"
+
+# The weighted Levenshtein decoder (revision plan, items 13 to 17): checked against a full
+# table, then used on the texts above, and lambda chosen from the unedited and attacked ones.
+step 10 "the weighted Levenshtein decoder: the plan's example, lambda = 1 = today's decoder, the band is exact ($device)" \
+    python docker/check_env.py weighted "$device"
+step 10 "re_search.py: the same texts, searched with $weighted_distance" \
+    python scripts/re_search.py "$out/hamming" --distance "$weighted_distance" --output-dir "$out/weighted"
+step 5 "the weighted search found every payload" \
+    python docker/check_env.py outputs "$out/weighted"
+step 15 "choose_indel_cost.py: lambda from the unedited and the attacked texts" \
+    python scripts/choose_indel_cost.py --unedited "$out/hamming" --unedited-negatives "$out/unwatermarked" \
+        --attacked "$out/attack" --attacked-negatives "$out/attack_negatives" --indel-costs 1 2 \
+        "${choose_backend[@]}" --output-dir "$out/choose"
+step 5 "the choice of lambda agrees with itself" \
+    python docker/check_env.py choose "$out/choose"
 
 echo
 if [ "${#failed[@]}" -eq 0 ]; then
