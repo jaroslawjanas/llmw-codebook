@@ -120,19 +120,29 @@ docker stop codebook-demo        # abort it; the cards are free again
 
 - `--gpu` names the cards: `0`, `0,1`, or `none`. Inside the container they are the only cards, so `main.py` uses all of them by default.
 - `--cache DIR` and `--output DIR` put `cache/` and `output/` on another disk. The environment variables `LLMWC_CACHE` and `LLMWC_OUTPUT` set their defaults. Inside the container the paths stay `./cache` and `./output`.
-- A machine can name its cache folder once in `docker/local.conf` (copy `docker/local.conf.template`), so that models never land on a small home disk when `--cache` is left out. The file is not tracked. `--cache` wins over the variable, and the variable over the file.
+- A machine can name both folders once in `docker/local.conf` (copy `docker/local.conf.template`), so that models and results never land on a small home disk when the options are left out. The file is not tracked. An option wins over its variable, and the variable over the file.
 - `--fg` stays attached and returns the command's exit code. `--shell` opens a shell in the image.
 - API keys for the paraphrasing attack and the judge go into `.env` (copy `.env.template`). `docker/run.sh` hands that file to Docker, so a key never appears on a command line.
 - Whatever a library writes to the home folder, such as Triton's compiled kernels, lands in `.home/` in the repository. What a Hugging Face library downloads without being told where goes to `cache/huggingface/`.
 - Python's hash seed is fixed inside the container (`PYTHONHASHSEED=0`), so nothing can depend on the order of a set from one run to the next.
 
-**Experiment templates.** `runs/` is the place for scripts that repeat one experiment each: a block of settings with the values that were used, followed by the `main.py` and `scripts/` commands. Each command gets an `--output-dir`, so a later step knows where an earlier one wrote its results. A tracked template is named `runs/<experiment>.template.sh`, names no card and no path of a particular machine, and is started inside a container:
+**Experiment templates.** Every experiment is one script, `runs/<experiment>.template.sh`, that generates the texts, scores them and writes the table or figure. [Reproducing the paper](#reproducing-the-paper) lists them. A template names no card and no path of a particular machine, and is started inside a container:
 
 ```bash
-bash docker/run.sh --gpu 0,1 --name <experiment> -- bash runs/<experiment>.template.sh
+bash docker/run.sh --gpu 0,1 --name payload-sizes -- bash runs/match-rate-payload-sizes.template.sh
+
+DRY_RUN=1 bash runs/match-rate-payload-sizes.template.sh             # print its commands and run nothing
+bash docker/run.sh --gpu 0 --name trial -- env OUT=output/trial OPENGEN_PROMPTS=20 NEGATIVE_PROMPTS=20 \
+  bash runs/match-rate-payload-sizes.template.sh                     # a small trial, in a folder of its own
 ```
 
-Everything else in `runs/` is ignored by git, so personal variants can sit beside the templates. No template is included yet; [Reproducing the paper](#reproducing-the-paper) lists the commands.
+- **Settings** have the paper's values and can each be changed for one start with `env NAME=value`. The shared ones are at the top of `runs/common.sh`, the others at the top of the template.
+- **Checking the scripts.** `docker/check_experiments.sh` runs every experiment at a tiny size with a 125M model and a stand-in for the paid service. Start it after changing a script or a template.
+- **Results** go to `output/paper/` (`OUT`), with the tables and figures in `output/paper/results/`.
+- **Stopping and starting again.** A finished step is skipped, so a stopped template goes on where it was. A run that several experiments need, such as the 20-bit OpenGen run, is made once by whichever template comes first; templates started side by side wait for each other there.
+- **Other settings need another `OUT`.** Each finished folder records the command that made it (`.step`), and a template stops if it finds a folder made by a different command, so a small trial is never mistaken for the full run.
+
+Everything else in `runs/` is ignored by git, so personal variants can sit beside the templates.
 
 ## Quick start
 
@@ -304,6 +314,8 @@ A text generated without a watermark depends only on the model, the prompts and 
 | `codebook_spread.py` | Nearest-neighbour distance statistics of a codebook. |
 | `spread_vs_n.py` | The same statistics swept over `n`, as a table and a plot. |
 | `benchmark_search.py` | Codebook search time per query. With a Levenshtein distance it times the best match and the runner-up, as the evaluation scripts search (`--top-k 1` for the best match only). |
+| `match_rate_table.py` | One table (Markdown and CSV) from several `matchrate_at_fpr.py` outputs, such as several payload sizes and decoders. |
+| `plot_spread_comparison.py` | The spread figure: linear against RNG codebooks under both distances, from four `spread_vs_n.py` outputs. |
 | `choose_indel_cost.py` | Chooses λ of the weighted Levenshtein decoder on validation texts and reports every decoder on held-out texts; see [Weighted Levenshtein](#weighted-levenshtein-λ). |
 | `benchmark_tokenizer.py` | Overhead of the TI correction. |
 | `perplexity.py` | Token-level perplexity of human, non-watermarked, and watermarked text under an evaluator model. Multi-GPU. |
@@ -342,13 +354,34 @@ The weighted Levenshtein distance charges 1 for a flipped bit and `λ` for an in
 - **Unit.** Costs are doubled so that the arithmetic stays in whole numbers: a weighted distance is written in half-steps (`7` means 3.5), in `generations.csv`, thresholds and plots alike. `config.json` records `"indel_cost"` and `"distance_unit": 0.5`, and `results.txt` says so in a line of its own.
 - **Exact search.** The search is exact, like the others. It takes the two nearest codewords by standard Levenshtein distance, computes their weighted distances, and uses the larger as a bound `U`: a path that costs at most `U` has at most `U / 2λ` insertions and deletions, so the table is only computed on that band of diagonals. Every codeword within the bound gets its exact distance, and so the best match and the runner-up are exact. At `λ = 1` the standard search answers directly.
 - **Speed.** Slower than the standard Levenshtein search, whose bit-parallel method only works when every edit costs 1. Time it with `benchmark_search.py --distance wlev-<λ>-triton`. The GPU kernel is written out for each band width (rounded up to a multiple of 8) and compiled on first use.
-- **Choosing λ.** `choose_indel_cost.py` scores the saved reads of unedited texts (`--unedited` runs) and attacked texts (`--attacked` folders of `attack_robustness.py`) with Hamming and with every `λ` of `--indel-costs`. Each decoder gets its own threshold per setting from the texts without a watermark (`--unedited-negatives`, `--attacked-negatives`). Odd prompt numbers are the validation half: they set the thresholds and choose `λ` (the largest mean validation share of correct IDs over the settings, then the fewest wrong IDs, then the smaller `λ`). Even prompt numbers are the held-out half, for which the script reports correct, wrong and rejected, the FPR, the search time per read, and paired counts against `λ = 1` and Hamming. It writes `results.txt`, `results.json` and `texts.csv`.
+- **Choosing λ.** `choose_indel_cost.py` scores the saved reads of unedited texts (`--unedited` runs) and attacked texts (`--attacked` folders of `attack_robustness.py`) with Hamming and with every `λ` of `--indel-costs`. Each decoder gets its own threshold per setting from the texts without a watermark (`--unedited-negatives`, `--attacked-negatives`). Odd prompt numbers are the validation half: they set the thresholds and choose `λ` (the largest mean validation share of correct IDs over the settings, then the fewest wrong IDs, then the smaller `λ`). Even prompt numbers are the held-out half, for which the script reports correct, wrong and rejected, the FPR, the search time per read, and how every `λ` differs from `λ = 1` and from Hamming on the same texts, with a 95% interval from a bootstrap by prompt. It writes `results.txt`, `results.json` and `texts.csv`.
 
 ## Reproducing the paper
 
-The commands below regenerate each result. `<run>` stands for a run directory created by `main.py`. The sample counts for timing (10,000 queries) and spread (50,000 codewords) are the paper's; other `--z` and `--n-prompts` values are examples.
+Each experiment has a template in `runs/`; [Experiment templates](#running-in-docker) explains how to start one, stop it and change its settings.
 
-**Match rate on 200 tokens (comparison with prior work).** Llama 2 7B on OpenGen, with `--n` set to 16, 20 and 24. Generate once with Hamming search, then reuse the same texts for Levenshtein:
+| Template | What it does | In the paper |
+|---|---|---|
+| `match-rate-payload-sizes` | Match rate for 16, 20 and 24 bits on OpenGen | Table II |
+| `match-rate-across-models` | Match rate at FPR ≤ 1% for six models on Essays and HC3 | Table III |
+| `extraction-time` | Search time per read | Table IV |
+| `attack-robustness` | Word deletion, insertion, synonyms and paraphrasing | Fig. 2 |
+| `roc-curves` | ROC curves and AUROC | Appendix, AUROC |
+| `codebook-spread` | Linear against RNG codebooks | Appendix, codebook spread |
+| `tokenization-overhead` | Time of the round-trip check | Appendix, TI correction |
+| `text-quality` | Perplexity and lexical diversity | Appendix, text quality |
+| `llm-judge` | LLM judge, on pairs that differ only in the watermark | Table VI |
+| `decoders-on-unedited-texts` | Hamming and weighted Levenshtein on unedited texts of the Instruct models | Revision |
+| `decoders-on-attacked-texts` | The same decoders on the attacked texts, read cut to `u` bits and whole | Revision |
+| `bias-ablation` | Logit bias 0, 2, 4 and 6, greedy and sampled | Revision |
+
+The BCH results of `match-rate-payload-sizes`, `match-rate-across-models`, `extraction-time` and `roc-curves` come from the templates of the same names on the `bch` branch. Table V states properties of the BCH codes; the results of that branch's `extraction-time` list them.
+
+`attack-robustness`, `decoders-on-attacked-texts` and `llm-judge` call a paid outside service and need `OPENROUTER_API_KEY` in `.env`; `PARAPHRASE=0` leaves the paraphrases out of the first two. `text-quality`, `llm-judge` and `bias-ablation` load a 31B evaluator for perplexity, which needs about 65 GB of card memory.
+
+The rest of this section explains the commands behind the templates, for running a part by hand. `<run>` stands for a run directory created by `main.py`.
+
+**Match rate on 200 tokens (Table II).** Llama 2 7B on OpenGen, with `--n` set to 16, 20 and 24. Generate once with Hamming search, then reuse the same texts for Levenshtein, and score each with `matchrate_at_fpr.py` as described below: the numbers of Table II are match rates at FPR ≤ 1%, like those of Table III.
 
 ```bash
 python main.py --model meta-llama/Llama-2-7b-hf \
@@ -358,7 +391,7 @@ python main.py --model meta-llama/Llama-2-7b-hf \
 python scripts/re_search.py output/<run> --distance levenshtein-triton
 ```
 
-**Match rate at FPR ≤ 1% across models.** Run `main.py` with `--n 24` and with `--u 127` or `--u 200` for each of the six models, on the default Essays-With-Instructions dataset and on HC3. The HC3 arguments used for the paper are not recorded in this repository. HC3 is stored on the Hub with a loading script, which the `datasets` version in `environment.yml` no longer runs, so `--dataset Hello-SimpleAI/HC3 <subset> <split> <column>` does not work with it. Name the repository's data file instead, with the commit, so that the same rows are read every time: `--dataset hf://datasets/Hello-SimpleAI/HC3@4d0ff18143b5a7e1b1e79beb540c04549d1e59d3/all.jsonl default train question` (24,322 rows; the other columns are `human_answers`, `chatgpt_answers` and `source`).
+**Match rate at FPR ≤ 1% across models.** Run `main.py` with `--n 24` and with `--u 127` or `--u 200` for each of the six models, on the default Essays-With-Instructions dataset and on HC3. The paper's HC3 prompts are the `question` column of the `train` split. HC3 is stored on the Hub with a loading script, which the `datasets` version in `environment.yml` no longer runs, so `--dataset Hello-SimpleAI/HC3 <subset> <split> <column>` does not work with it. Name the repository's data file instead, with the commit, so that the same rows are read every time: `--dataset hf://datasets/Hello-SimpleAI/HC3@4d0ff18143b5a7e1b1e79beb540c04549d1e59d3/all.jsonl default train question` (24,322 rows; the other columns are `human_answers`, `chatgpt_answers` and `source`).
 
 `matchrate_at_fpr.py` pools every watermarked run directly under `--output-root` that matches `--n`, `--u`, the metric, the generator and the key, whatever its dataset. Runs with `--bias 0` are not pooled: they are the negatives. So give the runs for this table a folder of their own, either by writing them there with `--output-dir <folder>/<run>` or by moving them. Add one `--bias 0` run per model and dataset, with the decoding settings of the watermarked runs and `--u 200`, which serves both columns. Then run the script once per table column:
 
@@ -490,8 +523,11 @@ docker/
   Dockerfile, build.sh         the environment image and how it is built
   run.sh                       run a command in a container, with this folder at /work
   check.sh, check_env.py       check an image on a machine, including the paper's values
+  check_experiments.sh         run every experiment at a tiny size (stub_service.py: its stand-in for the paid service)
   fixtures/                    the stored values those checks compare with
-runs/                          experiment templates (*.template.sh); none yet
+runs/
+  *.template.sh                one experiment each: generate, score, table or figure
+  common.sh, step.sh           the paper's settings, shared runs, and how steps are run once
 ```
 
 Not tracked: `cache/` (models, datasets, codebooks), `output/` (results), `logs/` (job and build logs), `.home/` (what libraries write to the home folder inside a container), `.hftoken` and `.env`.
