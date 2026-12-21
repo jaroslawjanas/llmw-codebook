@@ -239,7 +239,7 @@ The `<dataset>` part is empty with `--prompt` and is the file's base name for a 
 
 `generations.csv` and `generations.txt` are written in the order of the prompts, whatever the number of cards, so two runs of one command give the same files. The analysis scripts rely on that order: their seeded choices are drawn row by row.
 
-`generations.csv` has the columns `prompt_number` (the number `generations.txt` gives the prompt, 1 for the first), `prompt_text`, `codeword`, `watermark`, `decoded_codeword`, `retrieved_watermark`, `successful_watermark`, `distance`, `generated_token_ids`, `decoded_token_ids`, and `generated_text`. Here `watermark` is the embedded payload and `retrieved_watermark` the extracted one.
+`generations.csv` has the columns `prompt_number` (the number `generations.txt` gives the prompt, 1 for the first), `prompt_text`, `codeword`, `watermark`, `decoded_codeword`, `retrieved_watermark`, `successful_watermark`, `distance`, `runner_up_distance`, `generated_token_ids`, `decoded_token_ids`, and `generated_text`. Here `watermark` is the embedded payload and `retrieved_watermark` the extracted one. `runner_up_distance` is the distance of the second-closest codeword: when it equals `distance`, two IDs are equally near (a tie), and the analysis scripts count the text as rejected rather than trust whichever ID the search met first.
 
 Only texts that reach the full `u` tokens are scored. A text that hits end-of-sequence early is counted in "total prompts processed" but is excluded from the match rate and appears in neither `generations.csv` nor `generations.txt`. It is kept in `short_generations.csv`, which is written even when it is empty: the prompt, the payload, the number of tokens generated, the tokens, and the bits the decoder reads from them. An analysis can then decide what such a text counts as.
 
@@ -280,7 +280,7 @@ Details to keep in mind:
 - `opt-125m` is a base language model without a chat template: give it a text to continue, as above, rather than an instruction.
 - `CodebookHamming.find_closest_match` needs exactly `u` bits. `CodebookLevenshtein` and `CodebookLevenshteinTriton` accept shorter or longer sequences, but `decode` keeps only the first `u` tokens unless it is called with `truncate=False`.
 - Use the same device type (`"cpu"` or `"cuda"`) for the encoder and the decoder. See [Encoder and decoder must use the same device type](#encoder-and-decoder-must-use-the-same-device-type).
-- To decide whether a text is watermarked at all, compare `distance` with a threshold for your `(n, u, metric)`. `scripts/matchrate_at_fpr.py` reports the threshold for a target false-positive rate.
+- To decide whether a text is watermarked at all, compare `distance` with a threshold for your `(n, u, metric)`, and reject a tie. `scripts/matchrate_at_fpr.py` reports the threshold for a target false-positive rate.
 
 ## Analysis scripts
 
@@ -288,11 +288,15 @@ All scripts are run from the repository root, for example `python scripts/auroc.
 
 Two naming points: the scripts call the generator flag `--codebook-generation`, whereas `main.py` calls it `--codeword-generation`; and `--z` is a sample count, namely the number of random bit sequences used as non-watermarked negatives, or the number of queries or sampled codewords in the benchmark and spread scripts.
 
+**How the evaluation scripts decide** (`scripts/utils/evaluation.py`). A read is accepted when its nearest ID is unique (a tie is a rejection) and its distance is at most the threshold. Each watermarked text then ends in one of three outcomes: correct ID accepted, wrong ID accepted, or rejected; the three are shares of the scored texts, and texts that ended before `u` tokens are counted beside them. The threshold is the largest whose false-positive rate (FPR) on calibration negatives is at most the target, never above it. Negatives are texts without a watermark: runs of `main.py` with `--bias 0` (generated negatives), or `--z` random bit sequences (random negatives). Odd prompt numbers calibrate the threshold and even ones measure the FPR (random negatives are split by position the same way). Every rate is printed with its counts and a 95% Wilson interval.
+
+A text generated without a watermark depends only on the model, the prompts and the decoding settings, not on `n`, `u`, the key or the codebook, and bit `i` of a read depends only on tokens `i` and `i-1`. So one `--bias 0` run per model, dataset and decoding setting, with `u` at least the largest `u` you evaluate, serves every payload size, every decoder and every shorter `u`: the scripts cut each read to its first `u` bits, and also use the texts in `short_generations.csv` that reached `u` tokens. The same run is the non-watermarked baseline of the text-quality scripts.
+
 | Script | Purpose |
 |---|---|
 | `re_search.py` | Re-run the codebook search on an existing run with a different distance metric, without regenerating text. Verifies the codebook hash first. Writes a new run directory that holds search results only, with no generated text. |
-| `matchrate_at_fpr.py` | Match rate at a target false-positive rate (FPR). Picks the distance threshold whose FPR on random bit sequences is closest to the target, then scores every run under `--output-root` that matches `n`, `u`, the metric and the generator, pooled per model. |
-| `auroc.py` | ROC curve and AUROC for one run: successfully recovered texts against random bit sequences. |
+| `matchrate_at_fpr.py` | The three outcomes at FPR at most a target. Pools the watermarked runs under `--output-root` that match `n`, `u`, the metric, the generator and the key, per model, and sets one threshold per model from that model's `--bias 0` runs under `--negatives-root` (same key, device, dataset and decoding settings). `--negatives generated\|random\|both` (default `both`: the generated threshold drives the headline, and a comparison shows each source's threshold and the FPR it gives on both test halves). Writes `results.txt`, `results.json`, `table.png` and `histogram.png`. |
+| `auroc.py` | ROC curve and AUROC for one run: texts found (right ID, unique nearest) over all scored texts, against generated and/or random negatives (`--negatives`, `--negatives-root`). With both, `roc_curve.csv` holds the generated curve and `roc_curve_random.csv` the random one. |
 | `combine_auroc.py` | Overlay several ROC curves in one plot. |
 | `attack_robustness.py` | Match rate under word deletion, word insertion, synonym replacement, and LLM paraphrasing at a given attack budget. Paraphrasing is on by default and needs an API. Every attacked text is saved with the tokens and bits read from it, so the same attacks can be scored again with another distance or length policy (`--from-attacks`). |
 | `compare_robustness.py` | Bar chart comparing attack results with Qu et al., Yoo et al., and Cohen et al. The baseline values are fixed to the paper's setting (20 bits, 200 tokens, 10% budget). |
@@ -310,7 +314,7 @@ Two naming points: the scripts call the generator flag `--codebook-generation`, 
 - The attack needs `--api-base-url`, `--paraphrase-model` and a key (`--api-key` or the `OPENROUTER_API_KEY` environment variable). To run without paraphrasing, pass `--attacks deletion insertion synonym`.
 - The judge takes its key from `--api-key`, `OPENROUTER_API_KEY` or `OPENAI_API_KEY`, and uses the OpenAI endpoint unless `--api-base-url` is given.
 - In Docker, put the keys into `.env` (see [Running in Docker](#running-in-docker)); the variables are then set inside every container.
-- Failed judge calls are counted as ties and skipped paraphrase calls as misses, so check the `Errors` line and the `Skipped` column in the respective `results.txt`. When more than `--max-failure-rate` of the calls fail (default 0.05), both scripts still write their files and then end with an error (exit code 3).
+- Failed or unreadable judge answers are counted on their own and left out of the win and tie rates, which are taken over the answered pairs. Skipped paraphrase calls count as misses in the attack table and are left out of the outcome shares. Check the `Errors` and `failed` lines and the `Skipped` column in the respective `results.txt`. When more than `--max-failure-rate` of the calls fail (default 0.05), both scripts still write their files and then end with an error (exit code 3).
 - The judge and the paraphrasing service are outside this repository, so two runs of these two steps do not give the same texts.
 
 The insertion and synonym attacks need NLTK data (a tagger, WordNet and a word list). The Docker image holds fixed copies; outside Docker they are downloaded into `cache/nltk/` on first use.
@@ -344,20 +348,22 @@ python scripts/re_search.py output/<run> --distance levenshtein-triton
 
 **Match rate at FPR ≤ 1% across models.** Run `main.py` with `--n 24` and with `--u 127` or `--u 200` for each of the six models, on the default Essays-With-Instructions dataset and on HC3. The HC3 arguments used for the paper are not recorded in this repository. HC3 is stored on the Hub with a loading script, which the `datasets` version in `environment.yml` no longer runs, so `--dataset Hello-SimpleAI/HC3 <subset> <split> <column>` does not work with it. Name the repository's data file instead, with the commit, so that the same rows are read every time: `--dataset hf://datasets/Hello-SimpleAI/HC3@4d0ff18143b5a7e1b1e79beb540c04549d1e59d3/all.jsonl default train question` (24,322 rows; the other columns are `human_answers`, `chatgpt_answers` and `source`).
 
-`matchrate_at_fpr.py` pools every run directly under `--output-root` that matches `--n`, `--u`, the metric and the generator, whatever its dataset or bias. So give the runs for this table a folder of their own, either by writing them there with `--output-dir <folder>/<run>` or by moving them, then run the script once per table column:
+`matchrate_at_fpr.py` pools every watermarked run directly under `--output-root` that matches `--n`, `--u`, the metric, the generator and the key, whatever its dataset. Runs with `--bias 0` are not pooled: they are the negatives. So give the runs for this table a folder of their own, either by writing them there with `--output-dir <folder>/<run>` or by moving them. Add one `--bias 0` run per model and dataset, with the decoding settings of the watermarked runs and `--u 200`, which serves both columns. Then run the script once per table column:
 
 ```bash
-python scripts/matchrate_at_fpr.py --n 24 --u 127 --z 10000 --distance hamming \
+python main.py --model <model> --dataset <dataset ...> --n 24 --u 200 --n-prompts 2000 --bias 0 \
+  --output-dir output/fpr_table/<model>_<dataset>_unwatermarked
+python scripts/matchrate_at_fpr.py --n 24 --u 127 --distance hamming --negatives both --z 10000 \
   --fpr-target 0.01 --output-root output/fpr_table
 ```
 
 Repeat with `--u 200` and with `--distance levenshtein-triton`. Levenshtein runs can come from `main.py` or from `re_search.py`.
 
-**AUROC.** `auroc.py` takes one run per call and uses that run's metric, so call it on the Hamming run and on the Levenshtein run (or its `re_search.py` copy):
+**AUROC.** `auroc.py` takes one run per call and uses that run's metric, so call it on the Hamming run and on the Levenshtein run (or its `re_search.py` copy). Generated negatives are looked up next to the run, or under `--negatives-root`:
 
 ```bash
-python scripts/auroc.py --input-dir output/<hamming-run> --z 50000
-python scripts/auroc.py --input-dir output/<levenshtein-run> --z 50000
+python scripts/auroc.py --input-dir output/<hamming-run> --negatives both --z 50000
+python scripts/auroc.py --input-dir output/<levenshtein-run> --negatives both --z 50000
 python scripts/combine_auroc.py \
   --input-dir "output/auroc_*_hamming_*" --label Hamming \
   --input-dir "output/auroc_*_levenshtein*" --label Levenshtein
@@ -377,7 +383,15 @@ python scripts/compare_robustness.py --input-dir output/word_attack_n20_u200_bud
 # the same attacked texts under another decoder, without attacking again
 python scripts/attack_robustness.py --from-attacks output/word_attack_n20_u200_budget-0p1_<timestamp> \
   --distance hamming
+
+# thresholds per attack from the texts without a watermark, attacked the same way
+python scripts/attack_robustness.py --input-dir output/<bias-0 run> --attack-budget 0.1 \
+  --distance levenshtein-triton --output-dir output/attack_negatives
+python scripts/attack_robustness.py --from-attacks output/word_attack_n20_u200_budget-0p1_<timestamp> \
+  --negatives output/attack_negatives
 ```
+
+With `--negatives`, `results.txt` and `results.json` add, for no attack and for each attack, a threshold set on the attacked negatives (odd prompt numbers), the FPR on the rest, and the three outcomes. The negatives' saved reads are scored with the decoder and length policy of the run they are compared with.
 
 **Extraction time.** Repeat both with `--u 200`:
 
@@ -399,7 +413,7 @@ python scripts/spread_vs_n.py --n 24 --u 127 --z 50000 --distance hamming --code
 python scripts/benchmark_tokenizer.py --model meta-llama/Llama-2-7b-hf --n-prompts 500 --max-tokens 200
 ```
 
-**Text quality.** Each comparison needs a non-watermarked baseline and a watermarked run that share the model, `--dataset`, `--seed`, `--n-prompts`, `--n` and `--u`. The baseline adds `--bias 0 --temperature 0.6 --top-p 0.9`; the paper states these settings for the judge study. Sampled baselines differ from run to run (see `--seed`).
+**Text quality.** Each comparison needs a non-watermarked baseline and a watermarked run that share the model, `--dataset`, `--seed`, `--n-prompts`, `--n` and `--u`. For a matched comparison the baseline differs only by `--bias 0`. The paper's judge study gave the baseline `--temperature 0.6 --top-p 0.9` and the watermarked run greedy decoding; `perplexity.py` and `diversity.py` now list each source run's settings in `results.txt` and `sources.json`, and warn when two runs differ in more than the watermark.
 
 - Judge: Mistral 7B Instruct on SAR Prompts at `u = 127` and `u = 200`, judged by Gemma 4 31B IT.
 - Perplexity: Llama 2 7B on OpenGen at `u = 200`, evaluated with Gemma 4 31B.
