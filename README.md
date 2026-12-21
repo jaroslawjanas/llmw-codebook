@@ -61,9 +61,9 @@ bash docker/run.sh --gpu 0,1 --name demo -- python main.py --model facebook/opt-
 
 A machine can name its cache and output folders once in `docker/local.conf` (copy `docker/local.conf.template`); for one model cache shared with `master`, name the same cache folder in both, but give each branch its own output folder. Containers of this branch are named `codebook-bch-<name>`, and the defaults of `--cache` and `--output` come from `LLMWC_BCH_CACHE` and `LLMWC_BCH_OUTPUT`, so the two branches never write to the same results folder by accident.
 
-**Experiment templates.** `runs/` holds one script per experiment of the paper that has a BCH result. They work like the ones on `master`, whose README explains how to change a setting, make a small trial, or go on after a stop. `docker/check_experiments.sh` runs all of them at a tiny size.
+**Experiments.** `runs/` holds one script per experiment of the paper that has a BCH result. They work like the ones on `master`: started as it is, a script repeats the paper's experiment; all its settings are at its top, to be changed for one start with `env NAME=value` or in a copy named `runs/my-<name>.sh`, which git ignores. The README of `master` has the details. `docker/check_experiments.sh` runs all of them at a tiny size.
 
-| Template | What it does | In the paper |
+| Experiment | What it does | In the paper |
 |---|---|---|
 | `match-rate-payload-sizes` | Match rate for 16, 20 and 24 bits in 127 tokens and 32 bits in 200 tokens | Table II, BCH row |
 | `match-rate-across-models` | Match rate at FPR ≤ 1% for six models on Essays and HC3 | Table III, BCH column |
@@ -71,7 +71,7 @@ A machine can name its cache and output folders once in `docker/local.conf` (cop
 | `roc-curves` | The BCH curve; the figure with all curves is drawn on `master` | Appendix, AUROC |
 
 ```bash
-bash docker/run.sh --gpu 0,1 --name payload-sizes -- bash runs/match-rate-payload-sizes.template.sh
+bash docker/run.sh --gpu 0,1 --name payload-sizes -- bash runs/match-rate-payload-sizes.sh
 ```
 
 `docker/check.sh` also tests that the environment still gives the paper's values: BCH codewords equal stored ones, and a stored text of a paper run is read back and decoded to the payload stored with it. It checks the evaluation rules (intervals, thresholds, outcomes) and runs the analysis scripts on small runs with and without a watermark. The paper's results for this variant were made with `transformers` 4.51.3 and PyTorch 2.5.1; the check confirms that the current versions read those runs back unchanged.
