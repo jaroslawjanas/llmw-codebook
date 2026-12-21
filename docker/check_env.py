@@ -14,6 +14,15 @@
                                                  attacks scored a second time with the same decoder, gives the same answers;
                                                  OTHER, scored with another decoder, holds the same attacked texts and bits
 
+    python docker/check_env.py rules [cpu]       the evaluation rules (Wilson, threshold at most the target, outcomes)
+                                                 and the runner-up distance of every search back end
+    python docker/check_env.py unwatermarked LONG SHORT
+                                                 two runs without a watermark, with other n and u: the shorter one's
+                                                 texts and reads are the start of the longer one's
+    python docker/check_env.py matchrate DIR     an output of scripts/matchrate_at_fpr.py agrees with itself
+    python docker/check_env.py attack-outcomes DIR
+                                                 an output of scripts/attack_robustness.py --negatives agrees with itself
+
 Not part of docker/check.sh (slow, or they need the network). Run them when a
 package version changes:
 
@@ -675,10 +684,149 @@ def record(*flags):
     print(f"wrote {REFERENCE} (search backends compared on {device})")
 
 
+def rules(device="cuda"):
+    """The evaluation rules: Wilson intervals, the threshold rule, the three outcomes, and the runner-up search."""
+    from rapidfuzz.distance import Levenshtein
+    from scripts.utils.evaluation import (acceptable, false_positives, format_rate, outcomes, threshold_at_most,
+                                          wilson_interval)
+    from scripts.utils.search import search_with_runner_up
+    from src.codebooks import CodebookBase, CodebookHamming, CodebookLevenshtein
+
+    for (k, n), (low, high) in {(195, 200): (94.28, 98.93), (200, 200): (98.12, 100.0), (10, 1000): (0.54, 1.83)}.items():
+        a, b = wilson_interval(k, n)
+        assert round(a * 100, 2) == low and round(b * 100, 2) == high, f"Wilson {k}/{n}: {a:.5f}, {b:.5f}"
+    assert format_rate(0, 0) == "0 / 0 = n/a"
+    print("  Wilson intervals: the known values")
+
+    # the threshold: never above the target, and the largest such (whole numbers, many ties, rejected reads)
+    rng = np.random.default_rng(0)
+    for _ in range(300):
+        n = int(rng.integers(1, 300))
+        target = float(rng.choice([0.01, 0.05, 0.5]))
+        distances = rng.integers(-1, 12, n)
+        unique = acceptable(distances, distances + rng.integers(0, 3, n))
+        t = threshold_at_most(distances, unique, target)
+        rate = lambda value: false_positives(distances, unique, value)[0] / n
+        if t.value is None:
+            assert rate(None) <= target
+        else:
+            assert rate(t.value) <= target < rate(t.value + 1), f"threshold {t.value} is not the largest at or below {target}"
+    print("  thresholds: at most the target and the largest such (300 random sets of negatives with ties)")
+
+    true = np.array([1, 1, 1, 1, 1])
+    found = np.array([1, 2, 1, 1, 9])
+    distances = np.array([3, 2, -1, 4, 50])
+    runner_up = np.array([5, 4, -1, 4, 60])
+    counts = outcomes(true, found, distances, acceptable(distances, runner_up), 10)
+    assert counts == {"scored": 5, "correct": 1, "wrong": 1, "rejected": 3, "ties": 1, "not_searched": 1}, counts
+    print("  outcomes: a tie and a read that was not searched are rejections; the three add up")
+
+    # the runner-up distance of every back end against a plain computation, ties included
+    base = CodebookBase(n=SEARCH_N, u=24, secret_key=KEY, generator_cls=_generator("linear"), generator_kwargs={})
+    codes = ["".join(map(str, base.get_codeword_by_index(i))) for i in range(2 ** SEARCH_N)]
+    queries = [rng.integers(0, 2, int(rng.integers(18, 33)), dtype=np.uint8) for _ in range(40)]
+    fixed = [rng.integers(0, 2, 24, dtype=np.uint8) for _ in range(40)]
+    text = lambda q: "".join(map(str, q))
+
+    def plain(qs, levenshtein):
+        out = []
+        for q in qs:
+            d = sorted(Levenshtein.distance(text(q), c) if levenshtein else sum(a != b for a, b in zip(text(q), c))
+                       for c in codes)
+            out.append((d[0], d[1]))
+        return out
+
+    def got(result):
+        return list(zip(result[1].tolist(), result[2].tolist()))
+
+    expected_h, expected_l = plain(fixed, False), plain(queries, True)
+    backends = [("Faiss", CodebookHamming(base), fixed, expected_h, None),
+                ("Numba", CodebookLevenshtein(base), queries, expected_l, None)]
+    if device == "cuda":
+        from src.codebooks import CodebookLevenshteinTriton
+        triton = CodebookLevenshteinTriton(base, device="cuda:0")
+        backends.append(("Triton", triton, queries, expected_l, None))
+        backends.append(("Triton, two searches", triton, queries, expected_l, [triton, triton]))
+    for name, codebook, qs, expected, several in backends:
+        assert got(search_with_runner_up(qs, codebook, several)) == expected, f"{name}: runner-up distances are wrong"
+        single = [codebook.find_closest_match_with_runner_up(q)[2:] for q in qs]
+        assert single == expected, f"{name}: the single search's runner-up distances are wrong"
+    ties = sum(a == b for a, b in expected_l)
+    print(f"  runner-up distances: {', '.join(b[0] for b in backends)} = a plain computation "
+          f"(single and batch; {ties} of {len(queries)} Levenshtein queries tie)")
+
+
+def unwatermarked(long_dir, short_dir):
+    """Two runs without a watermark, with other n and u: the shorter one's texts and reads are the start of the longer one's."""
+    import csv
+    csv.field_size_limit(10 ** 9)
+
+    def texts(folder):
+        rows = {}
+        for name in ("generations.csv", "short_generations.csv"):
+            path = os.path.join(folder, name)
+            if os.path.isfile(path):
+                with open(path, newline="", encoding="utf-8") as f:
+                    for row in csv.DictReader(f):
+                        rows[int(row["prompt_number"])] = (json.loads(row["generated_token_ids"]), row["decoded_codeword"])
+        return rows
+
+    long_cfg = _fixture(os.path.join(long_dir, "config.json"))
+    short_cfg = _fixture(os.path.join(short_dir, "config.json"))
+    assert long_cfg["watermark"]["bias"] == 0 and short_cfg["watermark"]["bias"] == 0, "both runs must have bias 0"
+    assert long_cfg["watermark"]["n"] != short_cfg["watermark"]["n"], "the two runs must differ in n"
+    u = short_cfg["watermark"]["u"]
+    assert u < long_cfg["watermark"]["u"], "the second run must be the shorter one"
+    longer, shorter = texts(long_dir), texts(short_dir)
+    assert shorter and set(shorter) <= set(longer), "the runs do not hold the same prompts"
+    for number, (tokens, bits) in shorter.items():
+        assert tokens == longer[number][0][: len(tokens)], f"prompt {number}: the texts differ although no watermark was added"
+        assert bits == longer[number][1][: len(bits)], f"prompt {number}: the first {len(bits)} bits of the reads differ"
+    print(f"  {len(shorter)} texts: with no watermark, a run with n={short_cfg['watermark']['n']}, u={u} writes the "
+          f"start of the texts of a run with n={long_cfg['watermark']['n']}, u={long_cfg['watermark']['u']}, "
+          f"and reads the same first bits")
+
+
+def matchrate(folder):
+    """An output of scripts/matchrate_at_fpr.py is complete and its numbers agree with each other."""
+    result = _fixture(os.path.join(folder, "results.json"))
+    for name in ("results.txt", "table.png", "histogram.png"):
+        assert os.path.isfile(os.path.join(folder, name)), f"{folder}: {name} is missing"
+    target = result["parameters"]["target_fpr"]
+    sources = {"both": {"generated", "random"}}.get(result["parameters"]["negatives"], {result["parameters"]["negatives"]})
+    assert result["models"], f"{folder}: no model"
+    for model, entry in result["models"].items():
+        assert set(entry["by_source"]) == sources, f"{model}: negative sources {set(entry['by_source'])}"
+        for source, item in entry["by_source"].items():
+            o = item["outcomes"]
+            assert o["correct"]["k"] + o["wrong"]["k"] + o["rejected"]["k"] == o["scored"] == entry["texts"], (
+                f"{model}, {source}: the outcomes do not add up to the scored texts")
+            cal = item["calibration_fpr"]
+            assert cal["n"] > 0 and cal["k"] <= target * cal["n"] + 1e-9, f"{model}, {source}: calibration FPR above the target"
+            assert set(item["test_fpr"]) == sources, f"{model}, {source}: the FPR is not given on every test half"
+        print(f"  {model}: {entry['texts']} texts; per source, the outcomes add up and the calibration FPR is at most "
+              f"{target:.0%}")
+
+
+def attack_outcomes(folder):
+    """The outcomes of scripts/attack_robustness.py with negatives agree with each other."""
+    result = _fixture(os.path.join(folder, "results.json"))
+    assert result["negatives"], f"{folder}: made without negatives"
+    target = result["target_fpr"]
+    for name, item in result["settings"].items():
+        o = item["outcomes"]
+        assert o["correct"]["k"] + o["wrong"]["k"] + o["rejected"]["k"] == o["scored"], f"{name}: the outcomes do not add up"
+        cal = item["calibration_fpr"]
+        assert cal["n"] > 0 and cal["k"] <= target * cal["n"] + 1e-9, f"{name}: calibration FPR above the target"
+        assert "test_fpr" in item, f"{name}: no FPR on the test half"
+    print(f"  {', '.join(result['settings'])}: thresholds from attacked texts without a watermark; outcomes add up")
+
+
 if __name__ == "__main__":
     checks = {"card": card, "packages": packages, "reference": reference, "paper-row": paper_row, "search": search,
               "order": order, "outputs": outputs, "attacks": attacks, "paper-codebook": paper_codebook,
-              "paper-texts": paper_texts,
+              "paper-texts": paper_texts, "rules": rules, "unwatermarked": unwatermarked,
+              "matchrate": matchrate, "attack-outcomes": attack_outcomes,
               "datasets": datasets, "record": record}
     if len(sys.argv) < 2 or sys.argv[1] not in checks:
         sys.exit(__doc__)

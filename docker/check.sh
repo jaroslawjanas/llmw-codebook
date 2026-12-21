@@ -27,7 +27,16 @@
 #     the model's cache must be trimmed while it writes; the decoder reads the
 #     tokens that were generated, and no prompt is missing from the files;
 #   - scripts/attack_robustness.py deletes and inserts words, and its saved
-#     attacked texts score the same when they are scored a second time.
+#     attacked texts score the same when they are scored a second time;
+#   - the evaluation rules: Wilson intervals, a threshold never above the target
+#     FPR and the largest such, the three outcomes, and the runner-up distance
+#     (a tie for nearest) of every search back end against a plain computation;
+#   - texts generated without a watermark (bias 0) do not depend on n or u: a
+#     run with other n and a shorter u writes the start of the same texts and
+#     reads the same first bits, so one such run serves every payload size;
+#   - matchrate_at_fpr.py, auroc.py and attack_robustness.py --negatives set
+#     their thresholds from those texts and from random bits, and their numbers
+#     agree with each other.
 #
 # The model (facebook/opt-125m, 250 MB) is downloaded once into cache/models. It
 # needs no access token. The runs are written to output/_check/ and replaced by
@@ -108,6 +117,34 @@ step 10 "attack_robustness.py: the saved attacks, scored with $second_distance o
         --length-policy full --output-dir "$out/attack_other"
 step 5 "the attack folders are complete and agree" \
     python docker/check_env.py attacks "$out/attack" "$out/attack_again" "$out/attack_other"
+
+# The evaluation: texts generated without a watermark are the negatives that set the
+# thresholds. Such a text depends on the model, the prompts and the decoding only, so a
+# run with other n and u must write the start of the same texts.
+step 5 "the evaluation rules, and the runner-up distance of every search back end ($device)" \
+    python docker/check_env.py rules "$device"
+unwatermarked=(--model facebook/opt-125m --dataset docker/fixtures/prompts.json --n-prompts 4 --bias 0 --distance hamming)
+step 20 "main.py without a watermark (bias 0), on the same four prompts" \
+    python main.py "${unwatermarked[@]}" "${cuda[@]}" --n 10 --u 100 --output-dir "$out/unwatermarked"
+step 20 "main.py without a watermark, with n=8 and u=50" \
+    python main.py "${unwatermarked[@]}" "${cuda[@]}" --n 8 --u 50 --output-dir "$out/unwatermarked_u50"
+step 5 "without a watermark, the shorter run's texts and reads are the start of the longer run's" \
+    python docker/check_env.py unwatermarked "$out/unwatermarked" "$out/unwatermarked_u50"
+step 10 "matchrate_at_fpr.py: thresholds from generated and from random negatives" \
+    python scripts/matchrate_at_fpr.py --n 10 --u 100 --distance hamming --negatives both --z 1000 \
+        --output-root "$out" --output-dir "$out/matchrate"
+step 5 "the match-rate output agrees with itself" \
+    python docker/check_env.py matchrate "$out/matchrate"
+step 10 "auroc.py: generated and random negatives" \
+    python scripts/auroc.py --input-dir "$out/hamming" --negatives both --z 1000 --output-dir "$out/auroc"
+step 10 "attack_robustness.py: the texts without a watermark, attacked the same way" \
+    python scripts/attack_robustness.py --input-dir "$out/unwatermarked" --attack-budget 0.1 \
+        --attacks deletion insertion --output-dir "$out/attack_negatives"
+step 5 "attack_robustness.py: the saved attacks, with thresholds from the attacked negatives" \
+    python scripts/attack_robustness.py --from-attacks "$out/attack" --negatives "$out/attack_negatives" \
+        --output-dir "$out/attack_outcomes"
+step 5 "the attack outcomes agree with themselves" \
+    python docker/check_env.py attack-outcomes "$out/attack_outcomes"
 
 echo
 if [ "${#failed[@]}" -eq 0 ]; then
