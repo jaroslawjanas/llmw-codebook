@@ -30,6 +30,7 @@ __all__ = [
     "RNGCodewordGenerator",
     "BCHCodewordGenerator",
     "LinearCodeGenerator",
+    "gf2_rank",
 ]
 
 
@@ -43,6 +44,24 @@ def _int_to_bits(value: int, length: int) -> np.ndarray:
     for idx in range(length):
         bits[idx] = (value >> (length - 1 - idx)) & 1
     return bits
+
+
+def gf2_rank(matrix: np.ndarray) -> int:
+    """Rank of a 0/1 matrix over GF(2), where adding two rows is XOR.
+
+    np.linalg.matrix_rank does not answer this: it works over the real numbers. The rows
+    110, 011 and 101 are independent there, yet the third is the XOR of the first two.
+    """
+    basis: dict[int, int] = {}  # position of a row's highest 1 -> that row
+    for bits in np.asarray(matrix, dtype=np.uint8).tolist():
+        row = int("".join(map(str, bits)), 2) if bits else 0
+        while row:
+            top = row.bit_length() - 1
+            if top not in basis:
+                basis[top] = row
+                break
+            row ^= basis[top]
+    return len(basis)
 
 
 def _build_message_matrix(start: int, end: int, n: int) -> np.ndarray:
@@ -306,26 +325,57 @@ class LinearCodeGenerator(CodewordGenerator):
 
     where G is a random (n, u) binary generator matrix and r is a random u-bit
     affine offset vector, both derived deterministically from secret_key.
+
+    Two identities get the same codeword exactly when the rows of G that tell them apart
+    XOR to zero, so the 2^n codewords are all different exactly when G has rank n over
+    GF(2). generator_matrix() checks that and draws G again if it does not hold.
     """
+
+    # One draw fails with a chance of about 2^(n-u): 2^-103 at n=24, u=127. Even at n = u,
+    # where 7 draws in 10 fail, this many draws all fail only once in 10^9 keys.
+    MAX_DRAWS = 64
 
     @property
     def algorithm_tag(self) -> str:
         return "linear"
+
+    def generator_matrix(self) -> Tuple[np.ndarray, int]:
+        """G with rank n over GF(2), and the number of draws it took (1 = the first).
+
+        The first draw is seeded by the tag "linear-G", as it was before this check
+        existed, so a key whose first draw is good keeps the codebook it always had.
+        A draw of lower rank is thrown away and the next one is seeded by "linear-G-2",
+        then "linear-G-3", and so on: the same key always ends at the same matrix.
+        """
+        if self.n > self.u:
+            raise ValueError(
+                f"A linear code cannot give {2 ** self.n} different codewords of {self.u} bits "
+                f"(n={self.n} is larger than u={self.u})")
+        for draw in range(1, self.MAX_DRAWS + 1):
+            tag = "linear-G" if draw == 1 else f"linear-G-{draw}"
+            rng = np.random.default_rng(_derive_seed(self.secret_key, tag))
+            G = rng.integers(0, 2, size=(self.n, self.u), dtype=np.uint8)
+            if gf2_rank(G) == self.n:
+                return G, draw
+        raise RuntimeError(
+            f"No generator matrix of rank {self.n} in {self.MAX_DRAWS} draws for n={self.n}, u={self.u}: "
+            f"this should not happen with a working random generator")
+
+    def offset_vector(self) -> np.ndarray:
+        """The u-bit vector r that is XORed onto every codeword."""
+        rng = np.random.default_rng(_derive_seed(self.secret_key, "linear-r"))
+        return rng.integers(0, 2, size=self.u, dtype=np.uint8)
 
     def generate(self, *, workers: int, chunk_rows: Optional[int] = None) -> np.ndarray:
         table_size = 2 ** self.n
         bytes_per_code = (self.u + 7) // 8
         chunk_rows = chunk_rows or self._default_chunk_rows()
 
-        # Derive G and r deterministically from secret_key
-        seed_G = _derive_seed(self.secret_key, "linear-G")
-        seed_r = _derive_seed(self.secret_key, "linear-r")
-
-        rng_G = np.random.default_rng(seed_G)
-        G = rng_G.integers(0, 2, size=(self.n, self.u), dtype=np.uint8)
-
-        rng_r = np.random.default_rng(seed_r)
-        r = rng_r.integers(0, 2, size=self.u, dtype=np.uint8)
+        # G and r follow from secret_key alone; G is checked to give 2^n different codewords
+        G, draws = self.generator_matrix()
+        if draws > 1:
+            print(f"Linear code: the generator matrix was drawn {draws} times before it had rank {self.n}")
+        r = self.offset_vector()
 
         # Pre-allocate packed output
         packed_bits = np.empty((table_size, bytes_per_code), dtype=np.uint8)
