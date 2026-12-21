@@ -7,6 +7,8 @@
 #
 # Without a name it runs all of them, about 20 minutes, in a fresh folder. With names it runs only
 # those; several such containers can work side by side and share the runs they have in common.
+# Names do not clear the folder, and a step that finished there before is skipped: after a change to
+# a Python script delete output/_check_experiments first.
 # It ends with "ALL EXPERIMENTS WORK" or with the list of what failed (exit code 1).
 # The paid service that the judge and the paraphrase attack call is replaced by a stand-in
 # (docker/stub_service.py), so nothing is paid for and no key is needed.
