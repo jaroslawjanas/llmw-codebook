@@ -62,6 +62,7 @@ The redundancy `u − n` is what makes this reliable. With the default secret ke
 | Variant | How to run it | Best for | Trade-off |
 |---|---|---|---|
 | Codebook + Levenshtein (recommended when texts may be edited) | `--distance levenshtein-triton` (GPU) or `--distance levenshtein` (CPU) | Robustness to word deletion and light paraphrasing | Slower search; lower match rate than Hamming on unmodified text from instruction-tuned models; word insertion remains hard |
+| Codebook + weighted Levenshtein | `--distance wlev-<λ>-triton` (GPU) or `--distance wlev-<λ>` (CPU) | Edited texts, with a shift of the alignment made dearer than a flipped bit (λ chosen on validation texts, see [Weighted Levenshtein](#weighted-levenshtein-λ)) | Slower search than standard Levenshtein; λ has to be chosen |
 | Codebook + Hamming | `--distance hamming` (the default) | Speed and the highest match rate on unmodified text | One inserted or deleted token shifts every later bit |
 | BCH, no codebook | [`bch` branch](https://github.com/jaroslawjanas/llmw-codebook/tree/bch) | Payloads too large for a codebook (e.g. 32 bits) | Lower accuracy and robustness, especially on instruction-tuned models |
 
@@ -178,7 +179,7 @@ The first run with a new `(n, u, secret key, generator)` combination builds the 
 | `--secret-key` | `25111915` | Key for the vocabulary split and the codebook. The default is public: change it for any real use, and see [Codebook storage](#codebook-storage) for where the key is written. |
 | `--codeword-generation` | `linear` | Codebook construction: `linear` (random linear code), `rng` (independent random codewords), or `bch` (BCH codewords stored in the codebook; not the paper's BCH variant, see the [note on BCH](#variants)). |
 | `--bch-m` | auto | BCH field degree `m`, from 3 to 9. The native length 2<sup>m</sup> − 1 must be at least `u`. Only used with `bch`. |
-| `--distance` | `hamming` | Search metric and backend: `hamming` (Faiss, CPU), `levenshtein` (Numba, CPU), or `levenshtein-triton` (Triton, GPU). |
+| `--distance` | `hamming` | Search metric and backend: `hamming` (Faiss, CPU), `levenshtein` (Numba, CPU), `levenshtein-triton` (Triton, GPU), or the weighted Levenshtein distance `wlev-<λ>` (CPU) / `wlev-<λ>-triton` (GPU), where `λ` is the cost of inserting or deleting a bit, at least 1 and a multiple of 0.5 (e.g. `wlev-1.5-triton`). See [Weighted Levenshtein](#weighted-levenshtein-λ). |
 | `--skip-ti-correction` | off | Disable the tokenization-inconsistency (TI) correction during generation. With `--distance hamming`, a text that then re-tokenizes to fewer than `u` tokens aborts the run, so combine this flag with `--bypass-tokenization` or a Levenshtein distance. |
 | `--bypass-tokenization` | off | Read the bits from the generated token IDs instead of re-tokenizing the text. |
 
@@ -206,8 +207,8 @@ The first run with a new `(n, u, secret key, generator)` combination builds the 
 | Flag | Default | Description |
 |---|---|---|
 | `--num-gpus` | `0` | GPUs to use. `0` uses all of them, with one generation process per GPU. |
-| `--dedicated-search-gpu` | off | Reserve the last GPU for codebook search and generate on the others. Needs `levenshtein-triton` and at least 2 GPUs. |
-| `--delayed-search` | off | Generate everything first, then search on all GPUs in parallel. Needs `levenshtein-triton` and at least 1 GPU. |
+| `--dedicated-search-gpu` | off | Reserve the last GPU for codebook search and generate on the others. Needs a GPU distance (`levenshtein-triton` or `wlev-<λ>-triton`) and at least 2 GPUs. |
+| `--delayed-search` | off | Generate everything first, then search on all GPUs in parallel. Needs a GPU distance (`levenshtein-triton` or `wlev-<λ>-triton`) and at least 1 GPU. |
 | `--synch` | off | Run in a single process, without worker processes. Useful for debugging. |
 | `--workers` | `4` | Processes for codebook generation (`rng` and `bch`). |
 | `--chunk-rows` | auto | Rows per chunk during codebook generation. |
@@ -302,7 +303,8 @@ A text generated without a watermark depends only on the model, the prompts and 
 | `compare_robustness.py` | Bar chart comparing attack results with Qu et al., Yoo et al., and Cohen et al. The baseline values are fixed to the paper's setting (20 bits, 200 tokens, 10% budget). |
 | `codebook_spread.py` | Nearest-neighbour distance statistics of a codebook. |
 | `spread_vs_n.py` | The same statistics swept over `n`, as a table and a plot. |
-| `benchmark_search.py` | Codebook search time per query. |
+| `benchmark_search.py` | Codebook search time per query. With a Levenshtein distance it times the best match and the runner-up, as the evaluation scripts search (`--top-k 1` for the best match only). |
+| `choose_indel_cost.py` | Chooses λ of the weighted Levenshtein decoder on validation texts and reports every decoder on held-out texts; see [Weighted Levenshtein](#weighted-levenshtein-λ). |
 | `benchmark_tokenizer.py` | Overhead of the TI correction. |
 | `perplexity.py` | Token-level perplexity of human, non-watermarked, and watermarked text under an evaluator model. Multi-GPU. |
 | `perplexity_boxplot.py` | Box plot of the perplexity results. |
@@ -331,6 +333,16 @@ An attacked text rarely gives exactly `u` bits, and what the decoder does then i
 
 - `--length-policy cut` (default) searches the first `u` bits of a longer read; `full` searches the whole read and works with a Levenshtein distance only (`--no-truncate` is the older name for it).
 - A Levenshtein search takes a read shorter than `u` as it is. Hamming distance needs `u` bits: `--short-reads pad` (default) adds zeros at the end, `reject` does not search the read and counts a miss. The policy is then named `cut+pad` or `cut+reject`.
+
+### Weighted Levenshtein (λ)
+
+The weighted Levenshtein distance charges 1 for a flipped bit and `λ` for an inserted or deleted bit. `λ = 1` is the standard Levenshtein distance. A larger `λ` makes a shift of the alignment dearer, so an unrelated codeword can no longer look close through one deletion plus one insertion, while a real shift (a deleted or inserted token) can still be followed. `λ` changes the extraction only, so every `λ` can be tried on the same saved reads.
+
+- **Name.** `λ` is part of the distance name: `--distance wlev-2-triton` (GPU) or `wlev-2` (CPU), in `main.py`, `re_search.py`, `matchrate_at_fpr.py`, `auroc.py`, `attack_robustness.py` and `benchmark_search.py`. The name, and with it `λ`, goes into `config.json`, result folder names and cache file names, and runs are matched on it. `λ` must be at least 1 and a multiple of 0.5.
+- **Unit.** Costs are doubled so that the arithmetic stays in whole numbers: a weighted distance is written in half-steps (`7` means 3.5), in `generations.csv`, thresholds and plots alike. `config.json` records `"indel_cost"` and `"distance_unit": 0.5`, and `results.txt` says so in a line of its own.
+- **Exact search.** The search is exact, like the others. It takes the two nearest codewords by standard Levenshtein distance, computes their weighted distances, and uses the larger as a bound `U`: a path that costs at most `U` has at most `U / 2λ` insertions and deletions, so the table is only computed on that band of diagonals. Every codeword within the bound gets its exact distance, and so the best match and the runner-up are exact. At `λ = 1` the standard search answers directly.
+- **Speed.** Slower than the standard Levenshtein search, whose bit-parallel method only works when every edit costs 1. Time it with `benchmark_search.py --distance wlev-<λ>-triton`. The GPU kernel is written out for each band width (rounded up to a multiple of 8) and compiled on first use.
+- **Choosing λ.** `choose_indel_cost.py` scores the saved reads of unedited texts (`--unedited` runs) and attacked texts (`--attacked` folders of `attack_robustness.py`) with Hamming and with every `λ` of `--indel-costs`. Each decoder gets its own threshold per setting from the texts without a watermark (`--unedited-negatives`, `--attacked-negatives`). Odd prompt numbers are the validation half: they set the thresholds and choose `λ` (the largest mean validation share of correct IDs over the settings, then the fewest wrong IDs, then the smaller `λ`). Even prompt numbers are the held-out half, for which the script reports correct, wrong and rejected, the FPR, the search time per read, and paired counts against `λ = 1` and Hamming. It writes `results.txt`, `results.json` and `texts.csv`.
 
 ## Reproducing the paper
 
@@ -393,11 +405,23 @@ python scripts/attack_robustness.py --from-attacks output/word_attack_n20_u200_b
 
 With `--negatives`, `results.txt` and `results.json` add, for no attack and for each attack, a threshold set on the attacked negatives (odd prompt numbers), the FPR on the rest, and the three outcomes. The negatives' saved reads are scored with the decoder and length policy of the run they are compared with. Here the bias-0 run must have the same `u` as the watermarked run: an attacked read of a longer text does not stand for a shorter one, because after a deletion it still gives `u` real bits.
 
+**Weighted Levenshtein decoder.** Unedited texts: Llama 3.2 3B Instruct and Mistral 7B Instruct at `n = 24`, `u = 127`, with one `--bias 0` run each. Edited texts: the attacks above on Llama 2 7B at `n = 20`, `u = 200`, with the bias-0 run attacked the same way. Then, per model:
+
+```bash
+python scripts/choose_indel_cost.py \
+  --unedited output/<run> --unedited-negatives output/<bias-0 run> \
+  --attacked output/<attack folder> --attacked-negatives output/<attack folder of the bias-0 run> \
+  --indel-costs 1 1.5 2 3 --output-dir output/choose_<model>
+```
+
+Give `--attacked` folders made with `--attacks deletion insertion synonym` (and paraphrase, if used) for both the watermarked and the bias-0 run. `--length-policy full` searches whole attacked reads; Hamming is then left out, because it needs reads of `u` bits.
+
 **Extraction time.** Repeat both with `--u 200`:
 
 ```bash
 python scripts/benchmark_search.py --n 24 --u 127 --z 10000 --distance levenshtein-triton
 python scripts/benchmark_search.py --n 24 --u 127 --z 10000 --distance hamming --faiss-threads 8
+python scripts/benchmark_search.py --n 24 --u 127 --z 1000 --distance wlev-2-triton
 ```
 
 **Codebook spread (linear vs. RNG).** Repeat with `--u 200` and with `--distance levenshtein-triton`:
@@ -455,6 +479,8 @@ src/
     hamming.py                 CodebookHamming (Faiss)
     levenshtein.py             CodebookLevenshtein (Numba)
     levenshtein_triton.py      CodebookLevenshteinTriton (Triton GPU kernels)
+    weighted_levenshtein.py    weighted Levenshtein search, CPU (Numba) and GPU (Triton)
+    distances.py               the distance names (hamming, levenshtein, wlev-<λ>) and their units
   codebook.py                  deprecated stub, superseded by codebooks/
   model_formatters.py          chat-template formatting
   paths.py, utils.py           cache and result paths, dataset and token loading
@@ -488,6 +514,7 @@ All three are exact brute-force searches.
 
 - *Hamming* uses a Faiss `IndexBinaryFlat` on CPU.
 - *Levenshtein (CPU)* uses Myers' bit-parallel algorithm, JIT-compiled with Numba and run in parallel across CPU cores.
+- *Weighted Levenshtein (CPU and GPU)* computes the dynamic-programming table on a band of diagonals around the main one, wide enough for every path within a bound taken from the two nearest codewords by standard Levenshtein distance (see [Weighted Levenshtein](#weighted-levenshtein-λ)). The GPU kernel keeps one register per diagonal and is generated for each band width.
 - *Levenshtein (GPU)* runs the same algorithm in custom Triton kernels, with one GPU thread per codeword and the whole dynamic-programming loop inside the kernel. It is about 40× faster than the Numba backend at `n = 24` and returns identical results. Queries up to 192 bits use specialized kernels that keep all state in registers; longer queries fall back to a general kernel that keeps its state in GPU memory and is slower per bit.
 
 ### Tokenization-inconsistency (TI) correction
