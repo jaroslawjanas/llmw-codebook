@@ -170,6 +170,17 @@ step 15 "choose_indel_cost.py: lambda from the unedited and the attacked texts" 
 step 5 "the choice of lambda agrees with itself" \
     python docker/check_env.py choose "$out/choose"
 
+# The experiment templates at full size would take days; here each only prints its commands.
+print_templates() {
+    local t
+    for t in runs/*.template.sh; do
+        OPENROUTER_API_KEY=unused DRY_RUN=1 bash "$t" > /dev/null || { echo "$t"; return 1; }
+    done
+    echo "  $(ls runs/*.template.sh | wc -l) templates"
+}
+export -f print_templates
+step 2 "the experiment templates print their commands" bash -c print_templates
+
 echo
 if [ "${#failed[@]}" -eq 0 ]; then
     echo "ALL CHECKS PASSED"

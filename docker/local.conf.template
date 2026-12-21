@@ -9,3 +9,9 @@
 # line here the cache is cache/ in this folder.
 #
 # cache = /path/on/a/large/disk/llmw-codebook/cache
+#
+# output: the folder that receives the results, used when neither --output nor the
+# environment variable names one. Inside a container it is always output/. Without a
+# line here the results go to output/ in this folder.
+#
+# output = /path/on/a/large/disk/llmw-codebook/output

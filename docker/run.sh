@@ -23,7 +23,8 @@
 #                "cache" line of docker/local.conf, otherwise cache/ in the
 #                repository). Inside the container it is always /work/cache.
 #   --output DIR folder on this machine that receives the results (default:
-#                $LLMWC_OUTPUT if it is set, otherwise output/ in the repository).
+#                $LLMWC_OUTPUT if it is set, otherwise the "output" line of
+#                docker/local.conf, otherwise output/ in the repository).
 #                Inside the container it is always /work/output.
 #   --dry-run    print the docker command and run nothing
 #
@@ -52,7 +53,7 @@ PREFIX="codebook"
 CACHE_VAR="LLMWC_CACHE"
 OUTPUT_VAR="LLMWC_OUTPUT"
 
-usage() { sed -n '2,41p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,42p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
 die() { echo "$*" >&2; exit 2; }
 
 [ $# -ge 1 ] || { usage >&2; exit 2; }
@@ -75,14 +76,15 @@ while [ $# -gt 0 ]; do
 done
 
 # This machine's own settings (docker/local.conf, not tracked; see
-# docker/local.conf.template): where the cache is when neither --cache nor the
-# variable says so.
+# docker/local.conf.template): where the cache and the results are when neither
+# the option nor the variable says so.
 LOCAL_CONF="$REPO/docker/local.conf"
 conf_value() {    # conf_value KEY: the value of the line "KEY = value", or nothing
     [ -f "$LOCAL_CONF" ] || return 0
     sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*//p" "$LOCAL_CONF" | tail -n 1 | tr -d '\r' | sed 's/[[:space:]]*$//'
 }
 [ -n "$cache" ] || cache="$(conf_value cache)"
+[ -n "$output" ] || output="$(conf_value output)"
 
 if [ -z "$gpu" ]; then
     die "say which card: --gpu 0, --gpu 1, --gpu 0,1 or --gpu none"
