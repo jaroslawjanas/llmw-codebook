@@ -87,6 +87,10 @@ def parse_args() -> argparse.Namespace:
         help="Folder whose sub-folders are the runs to analyse (default: output/). "
              "Every watermarked run in it with this n and u is pooled, so give an experiment a folder of its own."
     )
+    parser.add_argument(
+        "--runs", type=Path, nargs="+", default=None,
+        help="Analyse exactly these run folders, instead of every matching one under --output-root"
+    )
     add_negatives_arguments(parser, "the folder of --output-root")
     parser.add_argument(
         "--output-dir", type=Path, default=None,
@@ -415,7 +419,7 @@ def negative_experiments_for(args: argparse.Namespace, experiments):
 def main() -> None:
     args = parse_args()
 
-    experiments = discover_experiments(args.output_root)
+    experiments = discover_experiments(args.output_root, args.runs)
     if experiments.empty:
         print("Error: No experiments found in output directory")
         sys.exit(1)
@@ -425,6 +429,13 @@ def main() -> None:
         available = experiments[experiments["watermarked"]][["n", "u"]].drop_duplicates().values.tolist()
         print(f"Error: No watermarked experiments found with n={args.n}, u={args.u}")
         print(f"Available (n, u) combinations: {available}")
+        sys.exit(1)
+
+    if args.runs is not None and len(matching) < len(args.runs):
+        used = {Path(p).resolve() for p in matching["path"]}
+        for run in args.runs:
+            if run.resolve() not in used:
+                print(f"Error: --runs: {run} is not a watermarked run with n={args.n}, u={args.u}")
         sys.exit(1)
 
     code = bch_code_of(matching)
@@ -439,8 +450,10 @@ def main() -> None:
     # Every model's runs without a watermark are found before any slow work
     generated_runs = {}
     if "generated" in args.sources:
-        negative_experiments = negative_experiments_for(args, experiments)
         root = args.negatives_root if args.negatives_root is not None else args.output_root
+        # with --runs, experiments holds only the named runs, so the negatives are looked for on their own
+        negative_experiments = (negative_experiments_for(args, experiments) if args.runs is None
+                                else discover_experiments(root))
         for model in models:
             generated_runs[model] = find_generated_runs(
                 negative_experiments, model, args.n, args.u, settings[model], root, "--negatives")
@@ -494,6 +507,7 @@ def main() -> None:
             "z": args.z if random_set is not None else None,
             "seed": args.seed if random_set is not None else None,
             "output_root": str(args.output_root) if args.output_root is not None else None,
+            "runs": [str(run) for run in args.runs] if args.runs is not None else None,
             "negatives_root": str(args.negatives_root) if args.negatives_root is not None else None,
         },
         "random_negatives": random_set.summary() if random_set is not None else None,

@@ -43,7 +43,7 @@ def experiment_record(exp_dir: Path, config: dict) -> dict:
     }
 
 
-def discover_experiments(output_dir: Path | str = None) -> pd.DataFrame:
+def discover_experiments(output_dir: Path | str = None, runs: list[Path | str] | None = None) -> pd.DataFrame:
     """
     Scan output directory and return metadata about all experiments.
 
@@ -51,6 +51,8 @@ def discover_experiments(output_dir: Path | str = None) -> pd.DataFrame:
 
     Args:
         output_dir: Path to output directory. Defaults to project output/.
+        runs: Read exactly these run folders instead of scanning output_dir. A folder
+            that is not a run is then an error, not skipped.
 
     Returns:
         DataFrame with columns:
@@ -73,8 +75,8 @@ def discover_experiments(output_dir: Path | str = None) -> pd.DataFrame:
 
     experiments = []
 
-    for exp_dir in output_dir.iterdir():
-        if not exp_dir.is_dir():
+    for exp_dir in [Path(run) for run in runs] if runs else output_dir.iterdir():
+        if not exp_dir.is_dir() and not runs:
             continue
 
         config_path = exp_dir / "config.json"
@@ -82,6 +84,8 @@ def discover_experiments(output_dir: Path | str = None) -> pd.DataFrame:
 
         # Skip directories missing required files
         if not config_path.exists() or not generations_path.exists():
+            if runs:
+                raise FileNotFoundError(f"{exp_dir} is not a finished run: config.json or generations.csv is missing")
             continue
 
         try:
@@ -89,6 +93,8 @@ def discover_experiments(output_dir: Path | str = None) -> pd.DataFrame:
                 config = json.load(f)
             experiments.append(experiment_record(exp_dir, config))
         except (json.JSONDecodeError, KeyError):
+            if runs:
+                raise
             # Skip malformed config files
             continue
 
