@@ -126,23 +126,28 @@ docker stop codebook-demo        # abort it; the cards are free again
 - Whatever a library writes to the home folder, such as Triton's compiled kernels, lands in `.home/` in the repository. What a Hugging Face library downloads without being told where goes to `cache/huggingface/`.
 - Python's hash seed is fixed inside the container (`PYTHONHASHSEED=0`), so nothing can depend on the order of a set from one run to the next.
 
-**Experiment templates.** Every experiment is one script, `runs/<experiment>.template.sh`, that generates the texts, scores them and writes the table or figure. [Reproducing the paper](#reproducing-the-paper) lists them. A template names no card and no path of a particular machine, and is started inside a container:
+**Experiments.** Every experiment is one script, `runs/<experiment>.sh`, that generates the texts, scores them and writes the table or figure. [Reproducing the paper](#reproducing-the-paper) lists them. Started as it is, a script repeats the paper's experiment. It names no card and no path of a particular machine, and runs inside a container:
 
 ```bash
-bash docker/run.sh --gpu 0,1 --name payload-sizes -- bash runs/match-rate-payload-sizes.template.sh
+bash docker/run.sh --gpu 0,1 --name payload-sizes -- bash runs/match-rate-payload-sizes.sh
 
-DRY_RUN=1 bash runs/match-rate-payload-sizes.template.sh             # print its commands and run nothing
-bash docker/run.sh --gpu 0 --name trial -- env OUT=output/trial OPENGEN_PROMPTS=20 NEGATIVE_PROMPTS=20 \
-  bash runs/match-rate-payload-sizes.template.sh                     # a small trial, in a folder of its own
+DRY_RUN=1 bash runs/match-rate-payload-sizes.sh                      # print its commands and run nothing
 ```
 
-- **Settings** have the paper's values and can each be changed for one start with `env NAME=value`. The shared ones are at the top of `runs/common.sh`, the others at the top of the template.
-- **Checking the scripts.** `docker/check_experiments.sh` runs every experiment at a tiny size with a 125M model and a stand-in for the paid service. Start it after changing a script or a template.
-- **Results** go to `output/paper/` (`OUT`), with the tables and figures in `output/paper/results/`.
-- **Stopping and starting again.** A finished step is skipped, so a stopped template goes on where it was. A run that several experiments need, such as the 20-bit OpenGen run, is made once by whichever template comes first; templates started side by side wait for each other there.
-- **Other settings need another `OUT`.** Each finished folder records the command that made it (`.step`), and a template stops if it finds a folder made by a different command, so a small trial is never mistaken for the full run.
+All settings of an experiment (models, dataset, bits, tokens, bias, number of texts, ...) are at the top of its script. There are two ways to change them:
 
-Everything else in `runs/` is ignored by git, so personal variants can sit beside the templates.
+```bash
+# for one start: name the setting and a results folder of its own
+bash docker/run.sh --gpu 0 --name trial -- env OUT=output/trial BITS=20 PROMPTS=100 bash runs/match-rate-payload-sizes.sh
+
+# to keep: copy the script and edit the values in the copy; git ignores runs/my-*
+cp runs/match-rate-payload-sizes.sh runs/my-payload-sizes.sh
+```
+
+- **Results** go to `output/paper/` (`OUT`); the tables and figures are in `output/paper/results/`, under the name of the script. A copy therefore has its own tables and figures, and still uses the texts it has in common with the paper's experiments.
+- **Nothing is overwritten.** Every finished folder, table and figure records the command that made it (`.step`). Before a script runs anything, it compares these with its own commands and stops if one was made with other settings; choose another `OUT` then.
+- **Stopping and starting again.** A finished step is skipped, so a stopped experiment goes on where it was. A run that several experiments need, such as the 20-bit OpenGen run, is made once by whichever comes first; experiments started side by side wait for each other there.
+- **Changing more than a setting.** The steps follow the settings in each script, and the ones that several experiments share are in `runs/common.sh`. After a change, `docker/check_experiments.sh` runs every experiment at a tiny size, with a 125M model and a stand-in for the paid service.
 
 ## Quick start
 
@@ -306,7 +311,7 @@ A text generated without a watermark depends only on the model, the prompts and 
 | Script | Purpose |
 |---|---|
 | `re_search.py` | Re-run the codebook search on an existing run with a different distance metric, without regenerating text. Verifies the codebook hash first. Writes a new run directory that holds search results only, with no generated text. |
-| `matchrate_at_fpr.py` | The three outcomes at FPR at most a target. Pools the watermarked runs under `--output-root` that match `n`, `u`, the metric, the generator and the key, per model, and sets one threshold per model from that model's `--bias 0` runs under `--negatives-root` (same key, device, dataset and decoding settings). `--negatives generated\|random\|both` (default `both`: the generated threshold drives the headline, and a comparison shows each source's threshold and the FPR it gives on both test halves). Writes `results.txt`, `results.json`, `table.png` and `histogram.png`. |
+| `matchrate_at_fpr.py` | The three outcomes at FPR at most a target. Pools the watermarked runs named with `--runs`, or all under `--output-root` that match `n`, `u`, the metric, the generator and the key, per model, and sets one threshold per model from that model's `--bias 0` runs under `--negatives-root` (same key, device, dataset and decoding settings). `--negatives generated\|random\|both` (default `both`: the generated threshold drives the headline, and a comparison shows each source's threshold and the FPR it gives on both test halves). Writes `results.txt`, `results.json`, `table.png` and `histogram.png`. |
 | `auroc.py` | ROC curve and AUROC for one run: texts found (right ID, unique nearest) over all scored texts, against generated and/or random negatives (`--negatives`, `--negatives-root`). With both, `roc_curve.csv` holds the generated curve and `roc_curve_random.csv` the random one. |
 | `combine_auroc.py` | Overlay several ROC curves in one plot. |
 | `attack_robustness.py` | Match rate under word deletion, word insertion, synonym replacement, and LLM paraphrasing at a given attack budget. Paraphrasing is on by default and needs an API. Every attacked text is saved with the tokens and bits read from it, so the same attacks can be scored again with another distance or length policy (`--from-attacks`). |
@@ -358,9 +363,9 @@ The weighted Levenshtein distance charges 1 for a flipped bit and `λ` for an in
 
 ## Reproducing the paper
 
-Each experiment has a template in `runs/`; [Experiment templates](#running-in-docker) explains how to start one, stop it and change its settings.
+Each experiment is a script in `runs/`; [Running in Docker](#running-in-docker) explains how to start one, stop it and change its settings.
 
-| Template | What it does | In the paper |
+| Experiment | What it does | In the paper |
 |---|---|---|
 | `match-rate-payload-sizes` | Match rate for 16, 20 and 24 bits on OpenGen | Table II |
 | `match-rate-across-models` | Match rate at FPR ≤ 1% for six models on Essays and HC3 | Table III |
@@ -375,11 +380,11 @@ Each experiment has a template in `runs/`; [Experiment templates](#running-in-do
 | `decoders-on-attacked-texts` | The same decoders on the attacked texts, read cut to `u` bits and whole | Revision |
 | `bias-ablation` | Logit bias 0, 2, 4 and 6, greedy and sampled | Revision |
 
-The BCH results of `match-rate-payload-sizes`, `match-rate-across-models`, `extraction-time` and `roc-curves` come from the templates of the same names on the `bch` branch. Table V states properties of the BCH codes; the results of that branch's `extraction-time` list them.
+The BCH results of `match-rate-payload-sizes`, `match-rate-across-models`, `extraction-time` and `roc-curves` come from the scripts of the same names on the `bch` branch. Table V states properties of the BCH codes; the results of that branch's `extraction-time` list them.
 
-`attack-robustness`, `decoders-on-attacked-texts` and `llm-judge` call a paid outside service and need `OPENROUTER_API_KEY` in `.env`; `PARAPHRASE=0` leaves the paraphrases out of the first two. `text-quality`, `llm-judge` and `bias-ablation` load a 31B evaluator for perplexity, which needs about 65 GB of card memory.
+`attack-robustness`, `decoders-on-attacked-texts` and `llm-judge` call a paid outside service and need `OPENROUTER_API_KEY` in `.env`; `ATTACKS="deletion insertion synonym"` leaves the paraphrases out of the first two. `text-quality`, `llm-judge` and `bias-ablation` load a 31B evaluator for perplexity, which needs about 65 GB of card memory.
 
-The rest of this section explains the commands behind the templates, for running a part by hand. `<run>` stands for a run directory created by `main.py`.
+The rest of this section explains the commands behind these scripts, for running a part by hand. `<run>` stands for a run directory created by `main.py`.
 
 **Match rate on 200 tokens (Table II).** Llama 2 7B on OpenGen, with `--n` set to 16, 20 and 24. Generate once with Hamming search, then reuse the same texts for Levenshtein, and score each with `matchrate_at_fpr.py` as described below: the numbers of Table II are match rates at FPR ≤ 1%, like those of Table III.
 
@@ -393,7 +398,7 @@ python scripts/re_search.py output/<run> --distance levenshtein-triton
 
 **Match rate at FPR ≤ 1% across models.** Run `main.py` with `--n 24` and with `--u 127` or `--u 200` for each of the six models, on the default Essays-With-Instructions dataset and on HC3. The paper's HC3 prompts are the `question` column of the `train` split. HC3 is stored on the Hub with a loading script, which the `datasets` version in `environment.yml` no longer runs, so `--dataset Hello-SimpleAI/HC3 <subset> <split> <column>` does not work with it. Name the repository's data file instead, with the commit, so that the same rows are read every time: `--dataset hf://datasets/Hello-SimpleAI/HC3@4d0ff18143b5a7e1b1e79beb540c04549d1e59d3/all.jsonl default train question` (24,322 rows; the other columns are `human_answers`, `chatgpt_answers` and `source`).
 
-`matchrate_at_fpr.py` pools every watermarked run directly under `--output-root` that matches `--n`, `--u`, the metric, the generator and the key, whatever its dataset. Runs with `--bias 0` are not pooled: they are the negatives. So give the runs for this table a folder of their own, either by writing them there with `--output-dir <folder>/<run>` or by moving them. Add one `--bias 0` run per model and dataset, with the decoding settings of the watermarked runs and `--u 200`, which serves both columns. Then run the script once per table column:
+`matchrate_at_fpr.py` pools every watermarked run directly under `--output-root` that matches `--n`, `--u`, the metric, the generator and the key, whatever its dataset; `--runs` names the run folders instead. Runs with `--bias 0` are not pooled: they are the negatives. So give the runs for this table a folder of their own, either by writing them there with `--output-dir <folder>/<run>` or by moving them. Add one `--bias 0` run per model and dataset, with the decoding settings of the watermarked runs and `--u 200`, which serves both columns. Then run the script once per table column:
 
 ```bash
 python main.py --model <model> --dataset <dataset ...> --n 24 --u 200 --n-prompts 2000 --bias 0 \
@@ -526,8 +531,8 @@ docker/
   check_experiments.sh         run every experiment at a tiny size (stub_service.py: its stand-in for the paid service)
   fixtures/                    the stored values those checks compare with
 runs/
-  *.template.sh                one experiment each: generate, score, table or figure
-  common.sh, step.sh           the paper's settings, shared runs, and how steps are run once
+  <experiment>.sh              one experiment each: settings, then generate, score, table or figure
+  common.sh, step.sh           the runs they share, and how steps are run once
 ```
 
 Not tracked: `cache/` (models, datasets, codebooks), `output/` (results), `logs/` (job and build logs), `.home/` (what libraries write to the home folder inside a container), `.hftoken` and `.env`.
