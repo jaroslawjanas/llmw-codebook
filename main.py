@@ -16,7 +16,17 @@ import src.provenance as provenance
 from src.utils import get_shuffled_essays, get_shuffled_texts, load_local_texts, ResultsInPromptOrder
 from src.llm_watermark import LLMWatermarkEncoder, LLMWatermarkDecoder
 from src.codebooks import CodebookBase, CodebookHamming, CodebookLevenshtein, CodebookLevenshteinTriton, RNGCodewordGenerator, BCHCodewordGenerator, LinearCodeGenerator
+from src.codebooks import CodebookWeightedLevenshtein, CodebookWeightedLevenshteinTriton
+from src.codebooks.distances import (DISTANCE_HELP, distance_unit, distance_unit_note, indel_cost_of, is_triton,
+                                     is_weighted, parse_distance)
 from tqdm import tqdm
+
+
+def gpu_search(base_codebook, distance, device=None):
+    """The GPU search of a -triton distance on one card (the first one when device is None)."""
+    if is_weighted(distance):
+        return CodebookWeightedLevenshteinTriton(base_codebook, indel_cost_of(distance), device=device)
+    return CodebookLevenshteinTriton(base_codebook, device=device)
 
 
 def gpu_generation_worker(watermarker_config, batch_items, results_queue):
@@ -87,7 +97,7 @@ def main():
     parser.add_argument("--seed", type=int, default=42, help="Random seed")
     parser.add_argument("--secret-key", type=str, default="25111915", help="Secret key used for watermarking and codebook generation (string)")
     parser.add_argument("--codeword-generation", type=str, choices=["rng", "bch", "linear"], default="linear", help="Codeword generation strategy for base codebook: 'rng' (random baseline), 'bch' (BCH-based), or 'linear' (random linear code)")
-    parser.add_argument("--distance", type=str, choices=["hamming", "levenshtein", "levenshtein-triton"], default="hamming", help="Distance metric for codebook search")
+    parser.add_argument("--distance", type=parse_distance, default="hamming", help=DISTANCE_HELP)
     parser.add_argument("--bch-m", type=int, default=None, help="BCH field degree m (n0=2^m-1). If None, auto-select optimal")
     parser.add_argument("--prompt", type=str, help="Custom prompt (uses random essay from dataset if not provided)")
     parser.add_argument("--dataset", type=str, nargs='+',
@@ -155,15 +165,15 @@ def main():
     if args.dedicated_search_gpu and args.delayed_search:
         parser.error("--dedicated-search-gpu and --delayed-search are mutually exclusive")
     if args.dedicated_search_gpu:
-        if args.distance != "levenshtein-triton":
-            parser.error("--dedicated-search-gpu requires --distance levenshtein-triton")
+        if not is_triton(args.distance):
+            parser.error("--dedicated-search-gpu requires a GPU search: --distance levenshtein-triton or wlev-<lambda>-triton")
         if num_gpus < 2:
             parser.error(f"--dedicated-search-gpu requires at least 2 GPUs (found {num_gpus})")
         if args.synch:
             parser.error("--dedicated-search-gpu cannot be used with --synch")
     if args.delayed_search:
-        if args.distance != "levenshtein-triton":
-            parser.error("--delayed-search requires --distance levenshtein-triton")
+        if not is_triton(args.distance):
+            parser.error("--delayed-search requires a GPU search: --distance levenshtein-triton or wlev-<lambda>-triton")
         if args.synch:
             parser.error("--delayed-search cannot be used with --synch")
 
@@ -287,6 +297,10 @@ def main():
             "hash_window": args.hash_window,
             "codeword_generation": args.codeword_generation,
             "distance": args.distance,
+            # λ of a weighted Levenshtein search (None otherwise), and what one unit of a stored
+            # distance is: 0.5 for weighted Levenshtein (half-steps), 1 for the other distances
+            "indel_cost": indel_cost_of(args.distance),
+            "distance_unit": distance_unit(args.distance),
             "bch_m": args.bch_m,
             "ti_correction": not args.skip_ti_correction,
             # what the TI correction compares after the round trip through text:
@@ -386,15 +400,17 @@ def main():
 
     if args.distance == "hamming":
         codebook = CodebookHamming(base_codebook)
-    elif args.distance == "levenshtein-triton":
+    elif is_triton(args.distance):
         if args.delayed_search:
             codebook = None  # Created after generation to save GPU memory
-        elif args.dedicated_search_gpu:
-            codebook = CodebookLevenshteinTriton(base_codebook, device=search_device)
         else:
-            codebook = CodebookLevenshteinTriton(base_codebook)
-    else:
+            codebook = gpu_search(base_codebook, args.distance, search_device if args.dedicated_search_gpu else None)
+    elif is_weighted(args.distance):
+        codebook = CodebookWeightedLevenshtein(base_codebook, indel_cost_of(args.distance))
+    elif args.distance == "levenshtein":
         codebook = CodebookLevenshtein(base_codebook)
+    else:
+        raise ValueError(f"no search for the distance {args.distance!r}")
 
     # Create decoder once (shared across all prompts)
     decoder = LLMWatermarkDecoder(
@@ -664,7 +680,7 @@ def main():
         # Workers are joined; GPU memory is freed. Create Triton codebook per GPU.
         search_codebooks = []
         for gpu_id in range(num_gpus):
-            cb = CodebookLevenshteinTriton(base_codebook, device=f'cuda:{gpu_id}')
+            cb = gpu_search(base_codebook, args.distance, f'cuda:{gpu_id}')
             search_codebooks.append(cb)
 
         # Distribute queries round-robin across GPUs
@@ -817,6 +833,8 @@ def main():
             f.write(f"Max {args.distance} distance for successful recoveries: {int(max_successful)}\n")
         else:
             f.write(f"No successful recoveries to calculate {args.distance} distance statistics\n")
+        if distance_unit_note(args.distance):
+            f.write(distance_unit_note(args.distance) + "\n")
 
         # Timing statistics
         f.write(f"Average generation time: {avg_generation_time:.2f} ms\n")

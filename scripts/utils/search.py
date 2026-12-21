@@ -44,6 +44,42 @@ def create_triton_codebooks(base_codebook, num_gpus: int) -> list:
     ]
 
 
+def build_search_codebook(base_codebook, distance: str, num_gpus: int = 0) -> tuple[object, list | None]:
+    """The search for a distance name (src/codebooks/distances.py) over a base codebook.
+
+    Returns (codebook, codebooks): codebooks holds one search per card for the GPU distances and is
+    None for the CPU ones; pass both to search_with_runner_up. An unknown name raises ValueError,
+    so no script falls back to another distance without saying so.
+    """
+    from src.codebooks import (
+        CodebookHamming,
+        CodebookLevenshtein,
+        CodebookWeightedLevenshtein,
+        CodebookWeightedLevenshteinTriton,
+    )
+    from src.codebooks.distances import indel_cost_of, is_triton, is_weighted, parse_distance
+
+    try:
+        name = parse_distance(distance)
+    except Exception as exc:  # argparse.ArgumentTypeError
+        raise ValueError(str(exc)) from None
+    if name == "hamming":
+        return CodebookHamming(base_codebook), None
+    if name == "levenshtein":
+        return CodebookLevenshtein(base_codebook), None
+    if name == "levenshtein-triton":
+        codebooks = create_triton_codebooks(base_codebook, resolve_triton_gpu_count(num_gpus))
+        return codebooks[0], codebooks
+    if is_weighted(name):
+        cost = indel_cost_of(name)
+        if is_triton(name):
+            codebooks = [CodebookWeightedLevenshteinTriton(base_codebook, cost, device=f"cuda:{i}")
+                         for i in range(resolve_triton_gpu_count(num_gpus))]
+            return codebooks[0], codebooks
+        return CodebookWeightedLevenshtein(base_codebook, cost), None
+    raise ValueError(f"no search for the distance {name!r}")
+
+
 def multi_gpu_triton_batch_search(
     codebooks: list,
     queries: list[np.ndarray] | np.ndarray,
@@ -137,7 +173,8 @@ def search_with_runner_up(
     Args:
         queries: 1D uint8 bit arrays. A Hamming codebook needs every query to be u bits long;
             the Levenshtein back ends take any length.
-        codebook: CodebookHamming, CodebookLevenshtein or CodebookLevenshteinTriton.
+        codebook: CodebookHamming, CodebookLevenshtein, CodebookLevenshteinTriton, or a weighted
+            Levenshtein search (distances in half-steps); see build_search_codebook.
         codebooks: Triton codebooks on several cards; used instead of `codebook` when more than one.
 
     Returns:

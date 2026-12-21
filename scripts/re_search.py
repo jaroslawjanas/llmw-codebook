@@ -34,16 +34,14 @@ import pandas as pd
 
 import src.paths as paths
 from scripts.utils import (
-    create_triton_codebooks,
+    build_search_codebook,
     load_experiment,
-    resolve_triton_gpu_count,
     search_with_runner_up,
 )
+from src.codebooks.distances import DISTANCE_HELP, distance_unit, distance_unit_note, indel_cost_of, parse_distance
 from src.codebooks import (
     BCHCodewordGenerator,
     CodebookBase,
-    CodebookHamming,
-    CodebookLevenshtein,
     LinearCodeGenerator,
     RNGCodewordGenerator,
 )
@@ -60,10 +58,9 @@ def main():
     )
     parser.add_argument(
         "--distance",
-        type=str,
+        type=parse_distance,
         required=True,
-        choices=["hamming", "levenshtein", "levenshtein-triton"],
-        help="Target distance metric",
+        help="Target distance. " + DISTANCE_HELP,
     )
     parser.add_argument("--num-gpus", type=int, default=0, help="Number of GPUs for Triton search (0 = all available, default: 0)")
     parser.add_argument("--output-dir", type=str, default=None, help="Write the results to exactly this folder; result files already in it are replaced (default: a new timestamped folder under output/)")
@@ -153,17 +150,9 @@ def main():
         print(f"Codebook hash verified: {computed_hash[:16]}...")
 
     # Wrap with target metric
-    codebooks = None
-    if args.distance == "hamming":
-        codebook = CodebookHamming(base_codebook)
-    elif args.distance == "levenshtein-triton":
-        num_gpus = resolve_triton_gpu_count(args.num_gpus)
-        codebooks = create_triton_codebooks(base_codebook, num_gpus)
-        codebook = codebooks[0]
-        if args.verbose:
-            print(f"Triton search across {num_gpus} GPU{'s' if num_gpus > 1 else ''}")
-    else:
-        codebook = CodebookLevenshtein(base_codebook)
+    codebook, codebooks = build_search_codebook(base_codebook, args.distance, args.num_gpus)
+    if args.verbose and codebooks:
+        print(f"Triton search across {len(codebooks)} GPU{'s' if len(codebooks) > 1 else ''}")
 
     # ------------------------------------------------------------------
     # 3. Re-search
@@ -211,6 +200,8 @@ def main():
     # config.json — deep copy, update distance and timestamp
     new_config = copy.deepcopy(config)
     new_config["watermark"]["distance"] = args.distance
+    new_config["watermark"]["indel_cost"] = indel_cost_of(args.distance)
+    new_config["watermark"]["distance_unit"] = distance_unit(args.distance)
     new_config["experiment"]["timestamp"] = timestamp
     with open(os.path.join(output_dir, "config.json"), "w", encoding="utf-8") as f:
         json.dump(new_config, f, indent=2)
@@ -260,6 +251,8 @@ def main():
         f.write(f"n (code table size): {n}\n")
         f.write(f"u (code size): {u}\n")
         f.write(f"Distance metric: {args.distance}\n")
+        if distance_unit_note(args.distance):
+            f.write(distance_unit_note(args.distance) + "\n")
         f.write(f"Codeword generation: {codeword_generation}\n")
         f.write(f"Secret key: {secret_key}\n")
         f.write(f"Timestamp: {timestamp}\n")

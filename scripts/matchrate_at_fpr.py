@@ -47,10 +47,10 @@ import pandas as pd
 
 import src.paths as paths
 from scripts.utils import (
-    create_triton_codebooks,
+    build_search_codebook,
     discover_experiments,
-    resolve_triton_gpu_count,
 )
+from src.codebooks.distances import DISTANCE_HELP, distance_unit_note, parse_distance
 from scripts.utils.evaluation import (
     acceptable,
     calibration_mask,
@@ -71,8 +71,6 @@ from scripts.utils.negative_generation import (
 from src.codebooks import (
     BCHCodewordGenerator,
     CodebookBase,
-    CodebookHamming,
-    CodebookLevenshtein,
     LinearCodeGenerator,
     RNGCodewordGenerator,
 )
@@ -224,6 +222,7 @@ def write_results(models: dict[str, dict], headline: str, random_info: dict | No
              f"  n (watermark bits): {args.n}",
              f"  u (codeword length): {args.u}",
              f"  distance: {args.distance}",
+             *([f"  {distance_unit_note(args.distance)}"] if distance_unit_note(args.distance) else []),
              f"  codeword generation: {args.codebook_generation}",
              f"  target FPR: at most {args.fpr_target * 100:.2f}%",
              f"  negatives: {args.negatives} (headline threshold from: {headline})"]
@@ -412,7 +411,7 @@ def main():
     # Required
     parser.add_argument("--n", type=int, required=True, help="Codebook size parameter (2^n entries)")
     parser.add_argument("--u", type=int, required=True, help="Code length in bits")
-    parser.add_argument("--distance", type=str, required=True, choices=["hamming", "levenshtein", "levenshtein-triton"], help="Distance metric")
+    parser.add_argument("--distance", type=parse_distance, required=True, help=DISTANCE_HELP)
 
     # Optional
     parser.add_argument("--codebook-generation", type=str, default="linear", choices=["rng", "bch", "linear"], help="Codeword generation algorithm (default: linear)")
@@ -465,14 +464,7 @@ def main():
     # bias-0 run stops the script before the long part)
     generated: dict[str, tuple[pd.DataFrame, dict]] = {}
     if args.negatives in ("generated", "both"):
-        codebooks = None
-        if args.distance == "hamming":
-            codebook = CodebookHamming(base_codebook)
-        elif args.distance == "levenshtein-triton":
-            codebooks = create_triton_codebooks(base_codebook, resolve_triton_gpu_count(args.num_gpus))
-            codebook = codebooks[0]
-        else:
-            codebook = CodebookLevenshtein(base_codebook)
+        codebook, codebooks = build_search_codebook(base_codebook, args.distance, args.num_gpus)
         missing = []
         for model, info in models.items():
             runs, reasons = find_negative_runs(negatives_root, model, args.secret_key, args.u, info["device"],

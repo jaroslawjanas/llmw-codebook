@@ -38,12 +38,11 @@ from scripts.utils.negative_generation import (
     generated_negatives,
     load_or_generate_negatives,
 )
-from scripts.utils.search import create_triton_codebooks, resolve_triton_gpu_count
+from scripts.utils.search import build_search_codebook
+from src.codebooks.distances import DISTANCE_HELP, distance_unit_note, metric_of, parse_distance
 from src.codebooks import (
     BCHCodewordGenerator,
     CodebookBase,
-    CodebookHamming,
-    CodebookLevenshtein,
     LinearCodeGenerator,
     RNGCodewordGenerator,
 )
@@ -83,10 +82,10 @@ def parse_args() -> argparse.Namespace:
         help="Output directory (default: auto-generated under output/)"
     )
     parser.add_argument(
-        "--distance", type=str, default=None,
-        choices=["hamming", "levenshtein", "levenshtein-triton"],
+        "--distance", type=parse_distance, default=None,
         help="Search back end for the negatives (default: the run's). It must measure the same distance "
-             "as the run (levenshtein and levenshtein-triton do); for another distance run re_search.py first."
+             "as the run (levenshtein and levenshtein-triton do, wlev-2 and wlev-2-triton do); for another "
+             "distance run re_search.py first. " + DISTANCE_HELP
     )
     args = parser.parse_args()
 
@@ -199,7 +198,10 @@ def create_results_txt(
         if "random" in curves:
             f.write(f"  z (random negatives): {args.z}, seed: {args.seed}\n")
         f.write(f"  codeword generation: {codeword_generation}\n")
-        f.write(f"  distance metric: {distance}\n\n")
+        f.write(f"  distance metric: {distance}\n")
+        if distance_unit_note(distance):
+            f.write(f"  {distance_unit_note(distance)}\n")
+        f.write("\n")
 
         f.write("Rules: a text is found when its nearest ID is the right one and unique (a tie is a\n"
                 "rejection) and its distance is at most the threshold; TPR is over all scored texts.\n"
@@ -308,7 +310,7 @@ def main() -> None:
     codeword_generation = config["watermark"]["codeword_generation"]
     run_distance = config["watermark"]["distance"]
     distance = args.distance if args.distance else run_distance
-    if distance.replace("-triton", "") != run_distance.replace("-triton", ""):
+    if metric_of(distance) != metric_of(run_distance):
         print(f"Error: the run's distances are {run_distance}, the negatives would be {distance}. "
               f"Search the run again first: python scripts/re_search.py {args.input_dir} --distance {distance}")
         sys.exit(1)
@@ -350,14 +352,7 @@ def main() -> None:
         }[codeword_generation]
         base = CodebookBase(n=n, u=u, secret_key=secret_key, generator_cls=generator_cls,
                             generator_kwargs=generator_kwargs)
-        codebooks = None
-        if distance == "hamming":
-            codebook = CodebookHamming(base)
-        elif distance == "levenshtein-triton":
-            codebooks = create_triton_codebooks(base, resolve_triton_gpu_count(args.num_gpus))
-            codebook = codebooks[0]
-        else:
-            codebook = CodebookLevenshtein(base)
+        codebook, codebooks = build_search_codebook(base, distance, args.num_gpus)
         table, info = generated_negatives(runs, u, codebook, codebooks)
         if info["texts"] == 0:
             print("Error: the bias-0 runs hold no text of u tokens or more")

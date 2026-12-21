@@ -27,16 +27,10 @@ from tqdm import tqdm
 
 import src.paths as paths
 from scripts.utils.loading import BIT_STRING_COLUMNS, discover_experiments
-from scripts.utils.search import (
-    create_triton_codebooks,
-    resolve_triton_gpu_count,
-    search_with_runner_up,
-)
+from scripts.utils.search import build_search_codebook, search_with_runner_up
 from src.codebooks import (
     BCHCodewordGenerator,
     CodebookBase,
-    CodebookHamming,
-    CodebookLevenshtein,
     LinearCodeGenerator,
     RNGCodewordGenerator,
 )
@@ -147,26 +141,15 @@ def generate_negative_distances(
         generator_kwargs=generator_kwargs,
     )
 
-    # Normalize distance name for experiment matching
-    distance_norm = distance.replace("-triton", "")
-
     # Generate random bits
     print(f"Generating {z} random bit sequences...")
     rng = np.random.default_rng(seed)
     random_bits = rng.integers(0, 2, size=(z, u), dtype=np.uint8)
 
     # Search based on distance metric
-    codebooks = None
-    if distance_norm == "hamming":
-        codebook = CodebookHamming(base_codebook)
-    elif distance == "levenshtein-triton":
-        num_gpus = resolve_triton_gpu_count(num_gpus)
-        codebooks = create_triton_codebooks(base_codebook, num_gpus)
-        codebook = codebooks[0]
-        print(f"Running Triton search over {z} queries across {num_gpus} GPU{'s' if num_gpus > 1 else ''}...")
-    else:  # levenshtein
-        codebook = CodebookLevenshtein(base_codebook)
-        print(f"Running batch Levenshtein search over {z} queries...")
+    codebook, codebooks = build_search_codebook(base_codebook, distance, num_gpus)
+    print(f"Running {distance} search over {z} queries"
+          + (f" across {len(codebooks)} GPU{'s' if len(codebooks) > 1 else ''}" if codebooks else "") + "...")
 
     distances = np.empty(z, dtype=np.int32)
     runner_ups = np.empty(z, dtype=np.int32)

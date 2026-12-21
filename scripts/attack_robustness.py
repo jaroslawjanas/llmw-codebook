@@ -46,16 +46,15 @@ from tqdm import tqdm
 
 import src.paths as paths
 from scripts.utils import (
-    create_triton_codebooks,
+    build_search_codebook,
     load_experiment,
-    resolve_triton_gpu_count,
     search_with_runner_up,
 )
+from src.codebooks.distances import DISTANCE_HELP, distance_unit_note, parse_distance
 from src.codebooks import (
     BCHCodewordGenerator,
     CodebookBase,
     CodebookHamming,
-    CodebookLevenshtein,
     LinearCodeGenerator,
     RNGCodewordGenerator,
 )
@@ -164,10 +163,9 @@ def parse_args() -> argparse.Namespace:
 
     # Search configuration
     parser.add_argument(
-        "--distance", type=str, default=None,
-        choices=["hamming", "levenshtein", "levenshtein-triton"],
-        help="Override distance metric (defaults to the run's value, or with --from-attacks to the one the "
-             "folder was scored with)",
+        "--distance", type=parse_distance, default=None,
+        help=DISTANCE_HELP + " Defaults to the run's distance, or with --from-attacks to the one the "
+             "folder was scored with.",
     )
     parser.add_argument("--num-gpus", type=int, default=0,
         help="Number of GPUs for Triton search (0 = all available, default: 0)")
@@ -1199,6 +1197,7 @@ def write_results_txt(
           if settings.get("rescored_from") else []),
         f"Model:       {model_name}",
         f"Parameters:  n={wm['n']}, u={wm['u']}, distance={scorer.distance}",
+        *([f"Unit:        {distance_unit_note(scorer.distance)}"] if distance_unit_note(scorer.distance) else []),
         f"Length:      {scorer.describe()}",
         f"Budget:      {budget} ({budget * 100:.0f}% of tokens)",
         f"Seed:        {settings['seed']}",
@@ -1366,17 +1365,9 @@ def _build_scorer(settings: dict, distance: str, args: argparse.Namespace) -> Sc
         generator_kwargs=generator_kwargs,
     )
 
-    codebooks = None
-    if distance == "hamming":
-        codebook = CodebookHamming(base_codebook)
-    elif distance == "levenshtein-triton":
-        num_gpus = resolve_triton_gpu_count(args.num_gpus)
-        codebooks = create_triton_codebooks(base_codebook, num_gpus)
-        codebook = codebooks[0]
-        if args.verbose:
-            print(f"Triton search across {num_gpus} GPU{'s' if num_gpus > 1 else ''}")
-    else:
-        codebook = CodebookLevenshtein(base_codebook)
+    codebook, codebooks = build_search_codebook(base_codebook, distance, args.num_gpus)
+    if args.verbose and codebooks:
+        print(f"Triton search across {len(codebooks)} GPU{'s' if len(codebooks) > 1 else ''}")
 
     return Scorer(codebook, codebooks, base_codebook, wm["u"], distance, args.length_policy, args.short_reads)
 

@@ -30,15 +30,16 @@ sys.path.insert(0, str(PROJECT_ROOT))
 import numpy as np
 
 import src.paths as paths
+from scripts.utils.search import build_search_codebook
 from src.codebooks import (
     BCHCodewordGenerator,
     CodebookBase,
     CodebookHamming,
     CodebookLevenshtein,
-    CodebookLevenshteinTriton,
     LinearCodeGenerator,
     RNGCodewordGenerator,
 )
+from src.codebooks.distances import DISTANCE_HELP, parse_distance
 
 
 def parse_args() -> argparse.Namespace:
@@ -48,7 +49,7 @@ def parse_args() -> argparse.Namespace:
     # Codebook parameters
     parser.add_argument("--n", type=int, required=True, help="Codebook size parameter (2^n entries)")
     parser.add_argument("--u", type=int, required=True, help="Code length in bits")
-    parser.add_argument("--distance", type=str, required=True, choices=["hamming", "levenshtein", "levenshtein-triton"], help="Distance metric")
+    parser.add_argument("--distance", type=parse_distance, required=True, help=DISTANCE_HELP)
     parser.add_argument("--codebook-generation", type=str, default="linear", choices=["rng", "bch", "linear"], help="Codeword generation algorithm (default: linear)")
     parser.add_argument("--secret-key", type=str, default="25111915", help="Codebook secret key (default: 25111915)")
     parser.add_argument("--bch-m", type=int, default=None, help="BCH field degree m (n0=2^m-1). If None, auto-select optimal")
@@ -58,6 +59,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--seed", type=int, default=42, help="Random seed (default: 42)")
     parser.add_argument("--batch-size", type=int, default=None, help="Batch size for search (default: all z at once)")
     parser.add_argument("--warmup", type=int, default=1, help="Number of warmup queries before timing (default: 1)")
+    parser.add_argument("--top-k", type=int, default=2, choices=[1, 2],
+                        help="Levenshtein distances: 2 = the best match and the runner-up, as the evaluation scripts "
+                             "search (default); 1 = the best match only. The weighted search is faster with 1.")
     parser.add_argument("--faiss-threads", type=int, default=1, help="Number of OpenMP threads for Faiss (default: 1)")
 
     # Output
@@ -251,8 +255,9 @@ def benchmark_levenshtein(
     codebook: CodebookLevenshtein,
     queries: np.ndarray,
     batch_size: int | None,
+    top_k: int = 2,
 ) -> dict:
-    """Benchmark Levenshtein (Numba) search."""
+    """Benchmark a Levenshtein search (standard or weighted, CPU or GPU)."""
     z = queries.shape[0]
 
     if batch_size is None:
@@ -265,7 +270,7 @@ def benchmark_levenshtein(
 
     for i in range(0, z, batch_size):
         batch = query_list[i : i + batch_size]
-        codebook.find_closest_match_batch(batch, distances_only=True)
+        codebook.find_closest_match_batch(batch, distances_only=True, top_k=top_k)
         total_queries += len(batch)
 
     t_elapsed = time.perf_counter() - t_start
@@ -304,6 +309,8 @@ def write_results(args: argparse.Namespace, results: dict, sys_info: dict[str, s
     lines.append(f"  warmup queries: {args.warmup}")
     if args.distance == "hamming":
         lines.append(f"  faiss threads: {args.faiss_threads}")
+    else:
+        lines.append(f"  top-k: {args.top_k} ({'best match and runner-up' if args.top_k == 2 else 'best match only'})")
     lines.append("")
     lines.append("-" * 60)
     lines.append("Results:")
@@ -353,10 +360,12 @@ def main() -> None:
         import faiss
         faiss.omp_set_num_threads(args.faiss_threads)
         codebook = CodebookHamming(base_codebook)
-    elif args.distance == "levenshtein-triton":
-        codebook = CodebookLevenshteinTriton(base_codebook)
     else:
-        codebook = CodebookLevenshtein(base_codebook)
+        codebook, _ = build_search_codebook(base_codebook, args.distance, num_gpus=1)
+        if hasattr(codebook, "warm_up"):
+            # the weighted GPU search compiles one kernel per band width; do that before timing
+            print("Compiling the weighted search kernels...")
+            codebook.warm_up()
 
     # Generate random codewords
     print(f"Generating {args.z} random codewords (seed={args.seed})...")
@@ -382,7 +391,7 @@ def main() -> None:
     if args.distance == "hamming":
         results = benchmark_hamming(codebook, queries, args.u, args.batch_size)
     else:
-        results = benchmark_levenshtein(codebook, queries, args.batch_size)
+        results = benchmark_levenshtein(codebook, queries, args.batch_size, args.top_k)
 
     # Output
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")

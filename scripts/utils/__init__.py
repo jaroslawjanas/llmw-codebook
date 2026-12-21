@@ -13,6 +13,7 @@ from .negative_generation import (
     load_or_generate_negatives,
 )
 from .search import (
+    build_search_codebook,
     create_triton_codebooks,
     multi_gpu_triton_batch_search,
     resolve_triton_gpu_count,
@@ -28,6 +29,7 @@ __all__ = [
     "source_description",
     "generate_negative_distances",
     "load_or_generate_negatives",
+    "build_search_codebook",
     "create_triton_codebooks",
     "multi_gpu_triton_batch_search",
     "resolve_triton_gpu_count",
