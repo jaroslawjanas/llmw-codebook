@@ -330,7 +330,7 @@ def main():
     
     # Initialize per-generation outputs DataFrame (only full-length generations will be recorded)
     # prompt_number is the number generations.txt gives the prompt: 1 for the first prompt
-    generations_columns = ["prompt_number", "prompt_text", "codeword", "watermark", "decoded_codeword", "retrieved_watermark", "successful_watermark", "distance", "generated_token_ids", "decoded_token_ids", "generated_text"]
+    generations_columns = ["prompt_number", "prompt_text", "codeword", "watermark", "decoded_codeword", "retrieved_watermark", "successful_watermark", "distance", "runner_up_distance", "generated_token_ids", "decoded_token_ids", "generated_text"]
     generations_df = pd.DataFrame(columns=generations_columns)
 
     #----------------------------------------#
@@ -414,6 +414,7 @@ def main():
     # Statistics accumulators
     successful_watermark_recoveries = 0
     successful_search_distances     = []    # For matches (Hamming or Levenshtein)
+    nearest_ties                    = 0     # Searches where two IDs were equally near
     full_generation_prompts         = 0     # Count prompts with full codeword-length generation
     properly_encoded_tokens         = 0     # Across full-length generations only
     total_tokens_generated          = 0     # Across full-length generations only
@@ -604,8 +605,11 @@ def main():
         else:
             # Real-time search (default or --dedicated-search-gpu)
             search_start = time.time()
-            best_codeword_match, retrieved_watermark, search_distance = codebook.find_closest_match(decoded_codeword)
+            # the runner-up distance shows a tie: two IDs equally near, which the evaluation rejects
+            best_codeword_match, retrieved_watermark, search_distance, runner_up_distance = (
+                codebook.find_closest_match_with_runner_up(decoded_codeword))
             search_time = time.time() - search_start
+            nearest_ties += int(runner_up_distance == search_distance)
             codebook_search_times.append(search_time)
 
             if args.verbose:
@@ -633,6 +637,7 @@ def main():
                 "retrieved_watermark": retrieved_watermark,
                 "successful_watermark": successful_watermark_flag,
                 "distance": search_distance,
+                "runner_up_distance": runner_up_distance,
                 "generated_token_ids": generated_ids,
                 "decoded_token_ids": decoded_token_ids,
                 "generated_text": generated_text,
@@ -671,14 +676,15 @@ def main():
             per_gpu_indices[gpu_id].append(i)
 
         def search_on_gpu(gpu_id):
-            """Run batch search on a single GPU. Returns list of (orig_idx, watermark, distance)."""
+            """Run batch search on a single GPU. Returns list of (orig_idx, watermark, distance, runner-up distance)."""
             queries = per_gpu_queries[gpu_id]
             indices = per_gpu_indices[gpu_id]
             if not queries:
                 return []
             cb = search_codebooks[gpu_id]
-            _, watermark_ids, distances = cb.find_closest_match_batch(queries)
-            return [(indices[j], int(watermark_ids[j]), int(distances[j])) for j in range(len(indices))]
+            _, watermark_ids, distances = cb.find_closest_match_batch(queries, top_k=2)
+            return [(indices[j], int(watermark_ids[j, 0]), int(distances[j, 0]), int(distances[j, 1]))
+                    for j in range(len(indices))]
 
         # Run search in parallel (Triton releases GIL during kernel execution)
         search_start = time.time()
@@ -689,8 +695,8 @@ def main():
             for future in as_completed(futures):
                 gpu_id = futures[future]
                 try:
-                    for orig_idx, wm, dist in future.result():
-                        all_search_results[orig_idx] = (wm, dist)
+                    for orig_idx, wm, dist, runner_up in future.result():
+                        all_search_results[orig_idx] = (wm, dist, runner_up)
                 except Exception as e:
                     print(f"Error: Triton search failed on cuda:{gpu_id}: {e}")
                     raise
@@ -705,7 +711,8 @@ def main():
         for i, ps in enumerate(pending_searches):
             if i not in all_search_results:
                 continue
-            retrieved_watermark, search_distance = all_search_results[i]
+            retrieved_watermark, search_distance, runner_up_distance = all_search_results[i]
+            nearest_ties += int(runner_up_distance == search_distance)
             codebook_search_times.append(avg_search_per_query)
 
             codeword_str = ''.join(map(str, ps['codeword']))
@@ -726,6 +733,7 @@ def main():
                 "retrieved_watermark": retrieved_watermark,
                 "successful_watermark": successful_watermark_flag,
                 "distance": search_distance,
+                "runner_up_distance": runner_up_distance,
                 "generated_token_ids": ps['generated_ids'],
                 "decoded_token_ids": ps['decoded_token_ids'],
                 "generated_text": ps['generated_text'],
@@ -779,6 +787,8 @@ def main():
         f.write(f"Total prompts processed: {total_prompts}\n")
         f.write(f"Prompts with full generation: {full_generation_prompts}\n")
         f.write(f"Successful watermark recoveries: {successful_watermark_recoveries} out of {full_generation_prompts}\n")
+        f.write(f"Searches with two IDs equally near (a tie; the evaluation scripts count it as rejected): "
+                f"{nearest_ties} out of {full_generation_prompts}\n")
         
         if full_generation_prompts > 0:
             success_rate = successful_watermark_recoveries / full_generation_prompts * 100

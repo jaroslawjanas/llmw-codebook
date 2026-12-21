@@ -36,8 +36,8 @@ import src.paths as paths
 from scripts.utils import (
     create_triton_codebooks,
     load_experiment,
-    multi_gpu_triton_batch_search,
     resolve_triton_gpu_count,
+    search_with_runner_up,
 )
 from src.codebooks import (
     BCHCodewordGenerator,
@@ -172,6 +172,7 @@ def main():
         print("Warning: Source generations.csv is empty. Producing empty output.")
         retrieved_watermarks = np.array([], dtype=np.int64)
         distances = np.array([], dtype=np.int32)
+        runner_up_distances = np.array([], dtype=np.int32)
     else:
         # Parse decoded_codeword strings → uint8 arrays
         queries = []
@@ -183,19 +184,8 @@ def main():
 
         search_start = time.time()
 
-        if isinstance(codebook, CodebookHamming):
-            # Batch Faiss search
-            query_matrix = np.stack(queries)
-            packed = CodebookBase._pack_bits_2d(query_matrix, u)
-            dist_arr, idx_arr = codebook.index.search(packed, 1)
-            distances = dist_arr[:, 0].astype(np.int32)
-            retrieved_watermarks = base_codebook.watermark_identities[idx_arr[:, 0]]
-        elif codebooks and len(codebooks) > 1:
-            # Multi-GPU Triton search
-            _, retrieved_watermarks, distances = multi_gpu_triton_batch_search(codebooks, queries)
-        else:
-            # Single-GPU Levenshtein / Triton batch search
-            _, retrieved_watermarks, distances = codebook.find_closest_match_batch(queries)
+        # nearest ID, its distance, and the runner-up distance (equal to it when two IDs tie)
+        retrieved_watermarks, distances, runner_up_distances = search_with_runner_up(queries, codebook, codebooks)
 
         search_time = time.time() - search_start
 
@@ -236,8 +226,15 @@ def main():
         "retrieved_watermark": retrieved_watermarks.astype(int) if len(retrieved_watermarks) > 0 else [],
         "successful_watermark": successful if len(successful) > 0 else [],
         "distance": distances.astype(int) if len(distances) > 0 else [],
+        "runner_up_distance": runner_up_distances.astype(int) if len(runner_up_distances) > 0 else [],
     })
     new_gen.to_csv(os.path.join(output_dir, "generations.csv"), index=False)
+
+    # short_generations.csv — the texts that ended before u tokens are not searched, but the
+    # evaluation scripts count them, so they go along with the run
+    source_short = source_dir / "short_generations.csv"
+    if source_short.exists():
+        shutil.copyfile(str(source_short), os.path.join(output_dir, "short_generations.csv"))
 
     # generations.txt — copy from source
     source_txt = source_dir / "generations.txt"
@@ -273,6 +270,8 @@ def main():
         f.write("=" * 60 + "\n")
         f.write(f"Total rows: {total_rows}\n")
         f.write(f"Successful watermark recoveries: {n_successful} out of {total_rows}\n")
+        f.write(f"Searches with two IDs equally near (a tie; the evaluation scripts count it as rejected): "
+                f"{int((runner_up_distances == distances).sum()) if len(distances) else 0} out of {total_rows}\n")
         if total_rows > 0:
             f.write(f"Success rate: {n_successful / total_rows * 100:.2f}%\n")
         f.write("\n")

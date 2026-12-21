@@ -16,6 +16,7 @@ from .search import (
     create_triton_codebooks,
     multi_gpu_triton_batch_search,
     resolve_triton_gpu_count,
+    search_with_runner_up,
 )
 
 __all__ = [
@@ -30,4 +31,5 @@ __all__ = [
     "create_triton_codebooks",
     "multi_gpu_triton_batch_search",
     "resolve_triton_gpu_count",
+    "search_with_runner_up",
 ]

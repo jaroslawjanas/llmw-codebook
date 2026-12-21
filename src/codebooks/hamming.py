@@ -97,9 +97,24 @@ class CodebookHamming:
         Returns (closest_codeword_bits, watermark_identity, distance_value).
         """
         target_array = np.asarray(target_codeword, dtype=np.uint8)
+        bits, watermark, dist, _ = self._search_one(target_array, k=1)
+        return bits, watermark, dist
+
+    def find_closest_match_with_runner_up(
+        self, target_codeword: Sequence[int] | np.ndarray
+    ) -> tuple[list[int], int, int, int]:
+        """
+        As find_closest_match, plus the runner-up distance: the distance of the second-closest
+        codeword. When it equals the best distance, two IDs are equally close (a tie), and
+        the evaluation counts the read as rejected rather than trusting whichever ID the
+        search happened to meet first.
+        Returns (closest_codeword_bits, watermark_identity, distance, runner_up_distance).
+        """
+        return self._search_one(np.asarray(target_codeword, dtype=np.uint8), k=2)
+
+    def _search_one(self, target_array: np.ndarray, k: int) -> tuple[list[int], int, int, int]:
         if target_array.ndim != 1 or target_array.shape[0] != self.u:
             raise ValueError(f"Target codeword must be a 1D sequence of length u={self.u}")
-
         if self.index is None or self.base.watermark_identities is None or self.base.packed_codes is None:
             raise RuntimeError("Codebook index not initialized")
 
@@ -112,14 +127,31 @@ class CodebookHamming:
         threads = faiss.omp_get_max_threads()
         faiss.omp_set_num_threads(1)
         try:
-            distances, indices = self.index.search(query, 1)  # type: ignore
+            distances, indices = self.index.search(query, k)  # type: ignore
         finally:
             faiss.omp_set_num_threads(threads)
         idx = int(indices[0, 0])
         dist = int(distances[0, 0])
+        # with a single codeword there is no runner-up: it counts as far away
+        runner_up = int(distances[0, 1]) if k > 1 and int(indices[0, 1]) >= 0 else self.u + 1
         watermark = int(self.base.watermark_identities[idx])
         bits = self.base.get_codeword_by_index(idx)
-        return bits.tolist(), watermark, dist
+        return bits.tolist(), watermark, dist, runner_up
+
+    def find_closest_match_batch_with_runner_up(
+        self, queries: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """For a (B, u) array of bits: (watermark_ids, distances, runner_up_distances), each (B,)."""
+        queries = np.asarray(queries, dtype=np.uint8)
+        if queries.ndim != 2 or queries.shape[1] != self.u:
+            raise ValueError(f"Queries must be a 2D array of shape (B, u={self.u})")
+        if queries.shape[0] == 0:
+            empty = np.empty(0, dtype=np.int64)
+            return empty, empty.astype(np.int32), empty.astype(np.int32)
+        distances, indices = self.index.search(CodebookBase._pack_bits_2d(queries, self.u), 2)  # type: ignore
+        runner_up = np.where(indices[:, 1] >= 0, distances[:, 1], self.u + 1).astype(np.int32)
+        watermark_ids = self.base.watermark_identities[indices[:, 0]]
+        return np.asarray(watermark_ids, dtype=np.int64), distances[:, 0].astype(np.int32), runner_up
 
     # ------------------------------------------------------------------
     # Index build/load helpers

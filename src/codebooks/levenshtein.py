@@ -257,6 +257,65 @@ def _search_codebook(
     return int(best_idx), int(best_dist)
 
 
+@njit(cache=True, parallel=True)
+def _search_codebook_top2(
+    query_packed: np.ndarray,
+    query_len: int,
+    codebook_packed: np.ndarray,
+    code_len: int,
+) -> Tuple[int, int, int]:
+    """As _search_codebook, plus the runner-up distance.
+
+    The runner-up distance is the second smallest distance over the whole codebook; it equals
+    the best distance when two entries tie for nearest.
+
+    Returns:
+        (best_index, best_distance, runner_up_distance)
+    """
+    N = codebook_packed.shape[0]
+    CHUNK = 65536
+    num_chunks = (N + CHUNK - 1) // CHUNK
+    far = np.int32(query_len + code_len + 1)
+
+    chunk_best_idx = np.empty(num_chunks, dtype=np.int64)
+    chunk_best_dist = np.empty(num_chunks, dtype=np.int32)
+    chunk_second_dist = np.empty(num_chunks, dtype=np.int32)
+
+    for c in prange(num_chunks):
+        start = c * CHUNK
+        end = min(start + CHUNK, N)
+        local_best_idx = start
+        local_best = far
+        local_second = far
+
+        for i in range(start, end):
+            d = np.int32(_myers_levenshtein(query_packed, query_len, codebook_packed[i], code_len))
+            if d < local_best:
+                local_second = local_best
+                local_best = d
+                local_best_idx = i
+            elif d < local_second:
+                local_second = d
+
+        chunk_best_idx[c] = local_best_idx
+        chunk_best_dist[c] = local_best
+        chunk_second_dist[c] = local_second
+
+    # Merge the chunks: a chunk's own runner-up can only matter when its best becomes the best
+    best_idx = np.int64(chunk_best_idx[0])
+    best = chunk_best_dist[0]
+    second = chunk_second_dist[0]
+    for c in range(1, num_chunks):
+        if chunk_best_dist[c] < best:
+            second = min(best, chunk_second_dist[c])
+            best = chunk_best_dist[c]
+            best_idx = chunk_best_idx[c]
+        else:
+            second = min(second, chunk_best_dist[c])
+
+    return int(best_idx), int(best), int(second)
+
+
 # The batch search is two compiled functions, not one with a top_k branch: a Numba
 # function must have a single return type, and the best match alone gives 1-D
 # arrays while the k best give 2-D ones.
@@ -491,6 +550,32 @@ class CodebookLevenshtein:
         watermark = int(self.base.watermark_identities[idx])
         bits = self.base.get_codeword_by_index(idx)
         return bits.tolist(), watermark, int(dist)
+
+    def find_closest_match_with_runner_up(
+        self, target_codeword: Sequence[int] | np.ndarray
+    ) -> Tuple[List[int], int, int, int]:
+        """
+        As find_closest_match, plus the runner-up distance: the distance of the second-closest
+        codeword. When it equals the best distance, two IDs are equally close (a tie).
+        Returns (closest_codeword_bits, watermark_identity, distance, runner_up_distance).
+        """
+        if self.codebook_packed is None or self.base.watermark_identities is None:
+            raise RuntimeError("Levenshtein codebook not initialized")
+
+        target_array = np.asarray(target_codeword, dtype=np.uint8).reshape(-1)
+        if target_array.size == 0:
+            # Empty query: every entry is u away, so every entry ties
+            bits = self.base.get_codeword_by_index(0)
+            return bits.tolist(), int(self.base.watermark_identities[0]), self.u, self.u
+        target_array = (target_array != 0).astype(np.uint8)
+
+        query_len = int(target_array.shape[0])
+        query_packed = _pack_bits_to_uint64(target_array, query_len)
+        idx, dist, runner_up = _search_codebook_top2(query_packed, query_len, self.codebook_packed, self.u)
+
+        idx = int(idx)
+        bits = self.base.get_codeword_by_index(idx)
+        return bits.tolist(), int(self.base.watermark_identities[idx]), int(dist), int(runner_up)
 
     def find_closest_match_batch(
         self,

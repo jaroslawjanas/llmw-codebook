@@ -837,6 +837,33 @@ class CodebookLevenshteinTriton:
         bits = self.base.get_codeword_by_index(idx)
         return bits.tolist(), watermark, int(dist)
 
+    def find_closest_match_with_runner_up(
+        self, target_codeword: Sequence[int] | np.ndarray
+    ) -> Tuple[List[int], int, int, int]:
+        """
+        As find_closest_match, plus the runner-up distance: the distance of the second-closest
+        codeword. When it equals the best distance, two IDs are equally close (a tie).
+        Returns (closest_codeword_bits, watermark_identity, distance, runner_up_distance).
+        """
+        if self._codebook_gpu is None or self.base.watermark_identities is None:
+            raise RuntimeError("Levenshtein Triton codebook not initialized")
+
+        target_array = np.asarray(target_codeword, dtype=np.uint8).reshape(-1)
+        if target_array.size == 0:
+            # Empty query: every entry is u away, so every entry ties
+            bits = self.base.get_codeword_by_index(0)
+            return bits.tolist(), int(self.base.watermark_identities[0]), self.u, self.u
+
+        target_array = (target_array != 0).astype(np.uint8)
+        query_len = int(target_array.shape[0])
+        query_packed = torch.from_numpy(_pack_query_to_int64(target_array, query_len)).to(self.device)
+        idxs, dists = _myers_search_triton(
+            query_packed, query_len, self._codebook_gpu, self.u, self.chunk_size, top_k=2
+        )
+        idx = int(idxs[0])
+        bits = self.base.get_codeword_by_index(idx)
+        return bits.tolist(), int(self.base.watermark_identities[idx]), int(dists[0]), int(dists[1])
+
     def find_closest_match_batch(
         self,
         queries: list[np.ndarray] | np.ndarray,

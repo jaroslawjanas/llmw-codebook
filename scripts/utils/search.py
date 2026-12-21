@@ -122,3 +122,56 @@ def multi_gpu_triton_batch_search(
             out_watermarks[idx] = watermarks
             out_distances[idx] = dists
         return out_indices, out_watermarks, out_distances
+
+
+def search_with_runner_up(
+    queries: list[np.ndarray],
+    codebook,
+    codebooks: list | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Nearest ID, its distance and the runner-up distance for every query, with any back end.
+
+    The runner-up distance is the distance of the second-closest codeword; it equals the best
+    distance when two IDs tie for nearest, which the evaluation counts as a rejection.
+
+    Args:
+        queries: 1D uint8 bit arrays. A Hamming codebook needs every query to be u bits long;
+            the Levenshtein back ends take any length.
+        codebook: CodebookHamming, CodebookLevenshtein or CodebookLevenshteinTriton.
+        codebooks: Triton codebooks on several cards; used instead of `codebook` when more than one.
+
+    Returns:
+        (watermark_ids, distances, runner_up_distances), each of shape (len(queries),).
+    """
+    from src.codebooks import CodebookHamming, CodebookLevenshtein
+
+    n_queries = len(queries)
+    if n_queries == 0:
+        empty = np.empty(0, dtype=np.int64)
+        return empty, empty.astype(np.int32), empty.astype(np.int32)
+
+    if isinstance(codebook, CodebookHamming):
+        return codebook.find_closest_match_batch_with_runner_up(np.stack(queries))
+
+    if isinstance(codebook, CodebookLevenshtein):
+        import numba
+        if n_queries < numba.get_num_threads():
+            # The batch search runs one query per thread: a few queries are faster one by one,
+            # each spread over all threads.
+            rows = [codebook.find_closest_match_with_runner_up(q) for q in queries]
+            return (np.array([r[1] for r in rows], dtype=np.int64),
+                    np.array([r[2] for r in rows], dtype=np.int32),
+                    np.array([r[3] for r in rows], dtype=np.int32))
+        _, watermark_ids, distances = codebook.find_closest_match_batch(list(queries), top_k=2)
+    elif codebooks and len(codebooks) > 1:
+        _, watermark_ids, distances = multi_gpu_triton_batch_search(codebooks, list(queries), top_k=2)
+    else:
+        _, watermark_ids, distances = codebook.find_closest_match_batch(list(queries), top_k=2)
+
+    watermark_ids = np.asarray(watermark_ids)
+    distances = np.asarray(distances)
+    if distances.ndim == 1:
+        # every query was empty: every entry is equally far away, so every query ties
+        return (watermark_ids.astype(np.int64), distances.astype(np.int32), distances.astype(np.int32))
+    return (watermark_ids[:, 0].astype(np.int64), distances[:, 0].astype(np.int32),
+            distances[:, 1].astype(np.int32))

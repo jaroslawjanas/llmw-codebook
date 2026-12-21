@@ -48,8 +48,8 @@ import src.paths as paths
 from scripts.utils import (
     create_triton_codebooks,
     load_experiment,
-    multi_gpu_triton_batch_search,
     resolve_triton_gpu_count,
+    search_with_runner_up,
 )
 from src.codebooks import (
     BCHCodewordGenerator,
@@ -84,13 +84,13 @@ BASELINE_CSV = "baseline.csv"
 DETAIL_COLUMNS = [
     "sample_index", "prompt_number", "attack_type", "original_watermark", "total_tokens", "tokens_affected",
     "original_text", "attacked_text", "skipped", "skip_reason",
-    "recovered_watermark", "distance", "success", "decoder_note",
+    "recovered_watermark", "distance", "runner_up_distance", "success", "decoder_note",
     "length_policy", "read_length", "query_length", "cut_bits", "padded_bits",
     "token_edit_distance", "bit_edit_distance", "attacked_token_ids", "attacked_bits",
 ]
 BASELINE_COLUMNS = [
     "sample_index", "prompt_number", "watermark",
-    "recovered_watermark", "distance", "success", "decoder_note",
+    "recovered_watermark", "distance", "runner_up_distance", "success", "decoder_note",
     "length_policy", "read_length", "query_length", "cut_bits", "padded_bits",
     "original_token_ids", "original_bits",
 ]
@@ -99,11 +99,11 @@ BASELINE_COLUMNS = [
 # into decimals ("107.0"), and a folder scored again would not equal its first scoring.
 INTEGER_COLUMNS = [
     "sample_index", "prompt_number", "watermark", "original_watermark", "total_tokens", "tokens_affected",
-    "recovered_watermark", "distance", "read_length", "query_length", "cut_bits", "padded_bits",
-    "token_edit_distance", "bit_edit_distance",
+    "recovered_watermark", "distance", "runner_up_distance", "read_length", "query_length", "cut_bits",
+    "padded_bits", "token_edit_distance", "bit_edit_distance",
 ]
 # What a search adds to a row; everything else in a row survives a second scoring unchanged.
-OUTCOME_COLUMNS = ["recovered_watermark", "distance", "success", "decoder_note",
+OUTCOME_COLUMNS = ["recovered_watermark", "distance", "runner_up_distance", "success", "decoder_note",
                    "length_policy", "read_length", "query_length", "cut_bits", "padded_bits"]
 
 
@@ -576,38 +576,13 @@ def _batch_search(
     queries: list[np.ndarray],
     codebook,
     codebooks: list | None,
-    base_codebook: CodebookBase,
-    u: int,
-) -> tuple[np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
-    Run batch codebook search across all decoded queries.
-
-    A Hamming search needs every query to be u bits long (see Scorer.score).
-
-    Returns:
-        (retrieved_watermarks, distances) — both 1D arrays of length len(queries)
+    Search every query: the nearest ID, its distance, and the runner-up distance (equal to it
+    when two IDs tie for nearest). A Hamming search needs every query to be u bits long
+    (see Scorer.score).
     """
-    if not queries:
-        return np.array([], dtype=np.int64), np.array([], dtype=np.int32)
-
-    if isinstance(codebook, CodebookHamming):
-        packed = CodebookBase._pack_bits_2d(np.stack(queries), u)
-        dist_arr, idx_arr = codebook.index.search(packed, 1)
-        distances = dist_arr[:, 0].astype(np.int32)
-        retrieved_watermarks = base_codebook.watermark_identities[idx_arr[:, 0]]
-    elif codebooks and len(codebooks) > 1:
-        _, retrieved_watermarks, distances = multi_gpu_triton_batch_search(codebooks, queries)
-    else:
-        # Use individual queries to avoid Numba type-unification issue in batch mode
-        n_queries = len(queries)
-        retrieved_watermarks = np.empty(n_queries, dtype=np.int64)
-        distances = np.empty(n_queries, dtype=np.int32)
-        for i, q in enumerate(queries):
-            _, wm, dist = codebook.find_closest_match(q)
-            retrieved_watermarks[i] = wm
-            distances[i] = dist
-
-    return np.asarray(retrieved_watermarks, dtype=np.int64), np.asarray(distances, dtype=np.int32)
+    return search_with_runner_up(queries, codebook, codebooks)
 
 
 class Scorer:
@@ -645,7 +620,7 @@ class Scorer:
         for bits in reads:
             query = bits[: self.u] if self.length_policy == "cut" else bits
             outcome = {
-                "recovered_watermark": -1, "distance": -1, "decoder_note": "",
+                "recovered_watermark": -1, "distance": -1, "runner_up_distance": -1, "decoder_note": "",
                 "length_policy": self.policy_name(), "read_length": int(len(bits)),
                 "query_length": int(len(query)), "cut_bits": int(len(bits) - len(query)), "padded_bits": 0,
             }
@@ -666,10 +641,11 @@ class Scorer:
             outcomes.append(outcome)
 
         if queries:
-            retrieved, distances = _batch_search(queries, self.codebook, self.codebooks, self.base_codebook, self.u)
+            retrieved, distances, runner_ups = _batch_search(queries, self.codebook, self.codebooks)
             for j, position in enumerate(searched):
                 outcomes[position]["recovered_watermark"] = int(retrieved[j])
                 outcomes[position]["distance"] = int(distances[j])
+                outcomes[position]["runner_up_distance"] = int(runner_ups[j])
         return outcomes
 
 
@@ -767,7 +743,8 @@ def _read_and_score(
 
     for record in records:
         if record["skipped"]:
-            record.update({"recovered_watermark": -1, "distance": -1, "success": False, "decoder_note": "",
+            record.update({"recovered_watermark": -1, "distance": -1, "runner_up_distance": -1,
+                           "success": False, "decoder_note": "",
                            "length_policy": scorer.policy_name()})
     return _with_integers(pd.DataFrame(records, columns=DETAIL_COLUMNS))
 
@@ -1015,6 +992,7 @@ def rescore_saved(folder: Path, attacks: list[str] | None, scorer: Scorer) -> tu
         outcomes = scorer.score([_text_to_bits(detail.at[i, "attacked_bits"]) for i in live])
         detail["length_policy"] = scorer.policy_name()
         detail["recovered_watermark"], detail["distance"], detail["success"], detail["decoder_note"] = -1, -1, False, ""
+        detail["runner_up_distance"] = -1
         for i, outcome in zip(live, outcomes):
             for column, value in outcome.items():
                 detail.at[i, column] = value
