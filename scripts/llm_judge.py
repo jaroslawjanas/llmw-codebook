@@ -46,6 +46,7 @@ import pandas as pd
 from tqdm import tqdm
 
 import src.paths as paths
+from scripts.utils.evaluation import format_rate
 from scripts.utils import load_experiment, parse_text_source, source_description
 
 
@@ -408,6 +409,22 @@ def evaluate_pairwise(
 # Output & visualization
 # ---------------------------------------------------------------------------
 
+def _count_verdicts(df: pd.DataFrame) -> tuple[int, int, int, int, int]:
+    """(watermarked wins, not-watermarked wins, ties, answered pairs, failed pairs).
+
+    A tie is the judge's answer [[C]]. A failed call or an answer without a readable choice
+    has no choice at all and is counted as failed, not as a tie.
+    """
+    answered_rows = df[df["choice"].notna()]
+    decided = answered_rows[answered_rows["choice"] != "C"]
+    wm_wins = int(((decided["choice"] == "A") & (decided["watermarked"] == "A") |
+                   (decided["choice"] == "B") & (decided["watermarked"] == "B")).sum())
+    nwm_wins = int(((decided["choice"] == "A") & (decided["not_watermarked"] == "A") |
+                    (decided["choice"] == "B") & (decided["not_watermarked"] == "B")).sum())
+    ties = int((answered_rows["choice"] == "C").sum())
+    return wm_wins, nwm_wins, ties, int(len(answered_rows)), int(len(df) - len(answered_rows))
+
+
 def _plot_pairwise(
     results: list[dict], run_dir: str, name_a: str, name_b: str,
 ) -> str | None:
@@ -423,13 +440,10 @@ def _plot_pairwise(
 
     fig, ax = plt.subplots(figsize=(5, 5))
 
-    valid = df[df["choice"].notna() & (df["choice"] != "C")]
-    wm_wins = int(((valid["choice"] == "A") & (valid["watermarked"] == "A") |
-                    (valid["choice"] == "B") & (valid["watermarked"] == "B")).sum())
-    nwm_wins = int(((valid["choice"] == "A") & (valid["not_watermarked"] == "A") |
-                     (valid["choice"] == "B") & (valid["not_watermarked"] == "B")).sum())
-    ties = int((df["choice"] == "C").sum() + df["choice"].isna().sum())
-    total = len(df)
+    # Rates are over the answered pairs: a failed call or an unreadable answer is missing
+    # data, not a judgement that both texts are equally good
+    wm_wins, nwm_wins, ties, answered, _ = _count_verdicts(df)
+    total = max(answered, 1)
     rates = [nwm_wins / total * 100, wm_wins / total * 100, ties / total * 100]
 
     bars = ax.bar(bar_labels, rates, color=bar_colors, alpha=0.8)
@@ -489,14 +503,10 @@ def _output_results_pairwise(
     csv_name = f"pairwise_{name_a}_vs_{name_b}.csv"
     df.to_csv(os.path.join(run_dir, csv_name), index=False)
 
-    # Summary — derive winners from choice + watermarked position
+    # Summary — derive winners from choice + watermarked position. Wins and ties are taken over
+    # the answered pairs; failed calls and unreadable answers are counted on their own.
     total = len(df)
-    valid = df[df["choice"].notna() & (df["choice"] != "C")]
-    wm_wins = int(((valid["choice"] == "A") & (valid["watermarked"] == "A") |
-                    (valid["choice"] == "B") & (valid["watermarked"] == "B")).sum())
-    nwm_wins = int(((valid["choice"] == "A") & (valid["not_watermarked"] == "A") |
-                     (valid["choice"] == "B") & (valid["not_watermarked"] == "B")).sum())
-    ties = int((df["choice"] == "C").sum() + (df["choice"].isna()).sum())
+    wm_wins, nwm_wins, ties, answered, failed = _count_verdicts(df)
 
     valid = df[df["choice"].notna()]
     pos_a_total = len(valid)
@@ -505,10 +515,15 @@ def _output_results_pairwise(
 
     summary_records = [{
         "dimension": DIMENSION,
-        "win_rate_watermarked": wm_wins / total * 100 if total > 0 else float("nan"),
-        "win_rate_not_watermarked": nwm_wins / total * 100 if total > 0 else float("nan"),
-        "tie_rate": ties / total * 100 if total > 0 else float("nan"),
+        "win_rate_watermarked": wm_wins / answered * 100 if answered > 0 else float("nan"),
+        "win_rate_not_watermarked": nwm_wins / answered * 100 if answered > 0 else float("nan"),
+        "tie_rate": ties / answered * 100 if answered > 0 else float("nan"),
         "n_pairs": total,
+        "n_answered": answered,
+        "n_failed": failed,
+        "wins_watermarked": wm_wins,
+        "wins_not_watermarked": nwm_wins,
+        "ties": ties,
         "position_a_win_rate": position_a_win_rate,
     }]
     summary_df = pd.DataFrame(summary_records)
@@ -540,6 +555,12 @@ def _output_results_pairwise(
             f"{row['win_rate_not_watermarked']:>15.1f}% {row['win_rate_watermarked']:>11.1f}% "
             f"{row['tie_rate']:>7.1f}% {row['position_a_win_rate']:>9.1f}%"
         )
+    lines.append("")
+    lines.append(f"Pairs: {total}; answered: {answered}; failed or unreadable (not in the rates): {failed}")
+    lines.append(f"  watermarked wins:     {format_rate(wm_wins, answered)}")
+    lines.append(f"  not watermarked wins: {format_rate(nwm_wins, answered)}")
+    lines.append(f"  ties:                 {format_rate(ties, answered)}")
+    lines.append("  (shares of the answered pairs; intervals: 95% Wilson)")
 
     cost = cost_tracker.to_dict()
     lines.append("")
@@ -658,8 +679,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--max-failure-rate", type=float, default=0.05,
         help="Largest share of judge calls that may fail or give no readable choice (default: 0.05). "
-             "Such calls are counted as ties; above this share the results are still written, "
-             "and the script then ends with an error.",
+             "Such calls are left out of the win and tie rates and counted on their own; above this share "
+             "the results are still written, and the script then ends with an error.",
     )
     parser.add_argument("--verbose", action="store_true", help="Show detailed per-evaluation output")
 
@@ -761,15 +782,15 @@ def main():
 
     _output_results_pairwise(results, source_descs, args, cost_tracker, name_a, name_b)
 
-    # A call that failed, or an answer without a readable choice, is counted as a tie.
-    # A few are harmless; many would shift the result without anyone noticing.
+    # A call that failed, or an answer without a readable choice, is left out of the rates.
+    # A few are harmless; many would leave the rates resting on a different set of pairs.
     failed = sum(1 for result in results if result.get("choice") is None)
     failure_rate = failed / len(results) if results else 0.0
     if failure_rate > args.max_failure_rate:
         print(
             f"\nERROR: {failed} of {len(results)} judge calls failed or gave no readable choice "
             f"({failure_rate:.1%}); --max-failure-rate allows {args.max_failure_rate:.1%}. "
-            f"They are counted as ties, so the results above are not usable as they are. "
+            f"They are left out of the rates, which therefore rest on fewer pairs than asked for. "
             f"The files were written all the same.",
             file=sys.stderr,
         )

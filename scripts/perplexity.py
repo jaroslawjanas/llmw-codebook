@@ -27,6 +27,7 @@ Usage examples:
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 import time
@@ -45,6 +46,7 @@ from tqdm import tqdm
 import src.paths as paths
 from src.utils import load_hf_token
 from scripts.utils import load_texts, parse_text_source, source_description
+from scripts.utils.loading import generation_settings_lines, source_generation_settings
 
 
 # ---------------------------------------------------------------------------
@@ -306,12 +308,18 @@ def _output_results(
     condition_results: dict[str, list[dict]],
     source_descriptions: dict[str, str],
     args: argparse.Namespace,
+    source_settings: dict[str, dict | None] | None = None,
 ) -> None:
     """Aggregate results, print summary table, save CSVs."""
 
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     model_clean = args.model.replace("/", "_")
     run_dir = paths.run_dir(args.output_dir, f"perplexity_{model_clean}_{timestamp}", args.save_dir)
+    source_settings = source_settings or {}
+    # how each source run was generated, so that a mismatched comparison shows in the folder itself
+    with open(os.path.join(run_dir, "sources.json"), "w", encoding="utf-8") as f:
+        json.dump({cond: {"description": desc, "generation": source_settings.get(cond)}
+                   for cond, desc in source_descriptions.items()}, f, indent=2)
 
     # Per-condition CSVs and stats
     summary_records = []
@@ -365,6 +373,8 @@ def _output_results(
     ]
     for cond, desc in source_descriptions.items():
         lines.append(f"  {cond}: {desc}")
+    lines.append("")
+    lines.extend(generation_settings_lines(source_settings))
     lines.append("")
     lines.append("-" * 70)
     lines.append(
@@ -432,6 +442,7 @@ def main():
     # --- Load texts ---
     conditions: dict[str, list[str]] = {}
     source_descriptions: dict[str, str] = {}
+    source_settings: dict[str, dict | None] = {}
 
     for attr_name, condition_name in [
         ("human_text", "human"),
@@ -451,6 +462,7 @@ def main():
 
         conditions[condition_name] = texts
         source_descriptions[condition_name] = source_description(source)
+        source_settings[condition_name] = source_generation_settings(source)
         print(f"Loaded {len(texts)} texts for '{condition_name}' from {source_descriptions[condition_name]}")
 
     if not conditions:
@@ -555,7 +567,7 @@ def main():
 
     # --- Output ---
     print()
-    _output_results(condition_results, source_descriptions, args)
+    _output_results(condition_results, source_descriptions, args, source_settings)
 
 
 if __name__ == "__main__":
