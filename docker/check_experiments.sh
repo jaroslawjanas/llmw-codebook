@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Run the experiments of runs/ at a tiny size, on a 125M model, to see that every step still works.
-# The numbers mean nothing. Start it after a change to a script or a template:
+# The numbers mean nothing. Start it after a change to a script:
 #
 #   bash docker/run.sh --gpu 0 --fg --name check-experiments -- bash docker/check_experiments.sh
 #   bash docker/run.sh --gpu 0 --fg --name check-roc -- bash docker/check_experiments.sh roc-curves
@@ -15,26 +15,31 @@
 set -uo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 small=facebook/opt-125m
-export OUT=output/_check_experiments OPENGEN_MODEL=$small OPENGEN_PROMPTS=16 NEGATIVE_PROMPTS=16 \
-    CROSS_MODEL_PROMPTS=8 CROSS_MODEL_BITS=10 RANDOM_NEGATIVES=1000
+export OUT=output/_check_experiments
 
-# tiny EXPERIMENT: its own settings at a tiny size, in settings
+# tiny EXPERIMENT: its settings at a tiny size, in settings; of two values for one name the last counts
 tiny() {
-    settings=()
+    settings=(MODEL=$small MODELS=$small PROMPTS=16 NEGATIVE_PROMPTS=16 RANDOM_NEGATIVES=1000)
     case "$1" in
-        match-rate-payload-sizes) settings=(SIZES="16:127 32:200") ;;
-        match-rate-across-models) settings=(MODELS=$small) ;;
-        extraction-time)          settings=(BITS=16 QUERIES=50) ;;
-        roc-curves)               settings=(BITS=16) ;;
+        match-rate-payload-sizes) settings+=(SIZES="16:127 32:200") ;;
+        match-rate-across-models) settings+=(BITS=10 PROMPTS=8) ;;
+        extraction-time)          settings+=(BITS=16 QUERIES=50) ;;
+        roc-curves)               settings+=(BITS=16) ;;
         *) echo "no tiny settings for '$1'; add them to docker/check_experiments.sh" >&2; return 1 ;;
     esac
 }
 
-[ $# -gt 0 ] || { rm -rf "$OUT"; set -- $(cd runs && ls *.template.sh | sed 's/\.template\.sh$//'); }
+# full_size EXPERIMENT: what is left of the full size with these settings. A setting that was renamed in
+# one place only would otherwise start a large model here.
+full_size() {
+    env "${settings[@]}" DRY_RUN=1 bash "runs/$1.sh" | grep -oE -- ' --(model [^ ]+|n-prompts all)' | sort -u | grep -vF -- " --model $small"
+}
+
+[ $# -gt 0 ] || { rm -rf "$OUT"; set -- $(grep -lE '^source .*common\.sh' runs/*.sh | grep -v '/my-' | sed -E 's#runs/(.*)\.sh#\1#'); }
 failed=()
 for name in "$@"; do
     echo "######## $name ($(date +%T))"
-    if tiny "$name" && env "${settings[@]}" bash "runs/$name.template.sh"; then
+    if tiny "$name" && ! full_size "$name" && env "${settings[@]}" bash "runs/$name.sh"; then
         printf '\n######## %s: ok (%s)\n' "$name" "$(date +%T)"
     else
         printf '\n######## %s: FAILED\n' "$name"

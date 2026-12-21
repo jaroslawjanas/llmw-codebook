@@ -19,12 +19,8 @@ hf_token
 /.home/
 /docker/local.conf
 
-# runs/: only the templates (*.template.sh) and the two files they share are tracked.
-# Your own run scripts stay on your machine and are never committed.
-/runs/*
-!/runs/*.template.sh
-!/runs/common.sh
-!/runs/step.sh
+# runs/: the experiments are tracked, your own versions of them (runs/my-<name>.sh) are not
+/runs/my-*
 
 # Sync with the server: the script names the server and the account
 sync.ps1
