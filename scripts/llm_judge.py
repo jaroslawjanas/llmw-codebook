@@ -48,6 +48,7 @@ from tqdm import tqdm
 import src.paths as paths
 from scripts.utils.evaluation import format_rate
 from scripts.utils import load_experiment, parse_text_source, source_description
+from scripts.utils.chat_service import ChatService
 
 
 # ---------------------------------------------------------------------------
@@ -131,30 +132,11 @@ class JudgeBackend(ABC):
 
 
 class OpenAICompatibleBackend(JudgeBackend):
-    def __init__(self, model: str, api_key: str, base_url: str | None = None, provider: str | None = None):
-        from openai import OpenAI
-        kwargs = {"api_key": api_key}
-        if base_url:
-            kwargs["base_url"] = base_url
-        self.client = OpenAI(**kwargs)
-        self.model = model
-        self.provider = provider
+    def __init__(self, service: ChatService):
+        self.service = service
 
     def judge(self, messages, temperature=0.0, max_tokens=1024):
-        extra_body = {}
-        if self.provider:
-            extra_body["provider"] = {"order": [self.provider]}
-        response = self.client.chat.completions.create(
-            model=self.model,
-            messages=messages,
-            temperature=temperature,
-            max_tokens=max_tokens,
-            extra_body=extra_body if extra_body else None,
-        )
-        text = response.choices[0].message.content or ""
-        inp = getattr(response.usage, "prompt_tokens", 0) or 0
-        out = getattr(response.usage, "completion_tokens", 0) or 0
-        return text, inp, out
+        return tuple(self.service.ask(messages, temperature=temperature, max_tokens=max_tokens))
 
 
 class LocalHFBackend(JudgeBackend):
@@ -473,6 +455,8 @@ def _save_config(run_dir: str, args: argparse.Namespace, source_descriptions: di
             "model": args.judge_model,
             "temperature": args.judge_temperature,
             "max_tokens": args.judge_max_tokens,
+            "provider": args.provider,
+            "thinking": args.thinking,
         },
         "evaluation": {
             "dimension": DIMENSION,
@@ -537,6 +521,8 @@ def _output_results_pairwise(
         "",
         f"Judge backend:  {args.judge_backend}",
         f"Judge model:    {args.judge_model}",
+        *([f"Judge host:     {args.provider}"] if args.provider else []),
+        *([f"Judge thinking: {args.thinking}"] if args.thinking else []),
         f"Dimension:      {DIMENSION}",
         f"N texts:        {args.n_texts}",
         f"Seed:           {args.seed}",
@@ -631,7 +617,12 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--provider", type=str, default=None,
-        help="OpenRouter provider to route to (e.g., Parasail, Novita, Together)",
+        help="OpenRouter: the one host that answers every request, e.g. siliconflow/fp8 (default: any host)",
+    )
+    parser.add_argument(
+        "--thinking", type=str, default=None,
+        help="How much a thinking model thinks before it answers: low, high, max (default: the model's own default). "
+             "Thinking counts towards --judge-max-tokens",
     )
     parser.add_argument(
         "--judge-temperature", type=float, default=0.0,
@@ -762,7 +753,8 @@ def main():
         if not api_key:
             print("Error: --api-key or OPENROUTER_API_KEY/OPENAI_API_KEY env var required for openai backend")
             sys.exit(1)
-        backend = OpenAICompatibleBackend(args.judge_model, api_key, args.api_base_url, args.provider)
+        backend = OpenAICompatibleBackend(
+            ChatService(args.judge_model, api_key, args.api_base_url, args.provider, args.thinking))
     elif args.judge_backend == "local":
         backend = LocalHFBackend(args.judge_model, args.load_in_4bit, args.load_in_8bit)
     else:

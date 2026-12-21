@@ -50,6 +50,7 @@ from scripts.utils import (
     load_experiment,
     search_with_runner_up,
 )
+from scripts.utils.chat_service import ChatService
 from src.codebooks.distances import DISTANCE_HELP, distance_unit_note, parse_distance
 from src.codebooks import (
     BCHCodewordGenerator,
@@ -156,6 +157,10 @@ def parse_args() -> argparse.Namespace:
         help="API key for paraphrasing (falls back to OPENROUTER_API_KEY env var)")
     parser.add_argument("--paraphrase-model", type=str, default=None,
         help="Model name for paraphrasing (e.g., openai/gpt-4o-mini)")
+    parser.add_argument("--paraphrase-provider", type=str, default=None,
+        help="OpenRouter: the one host that answers every request, e.g. siliconflow/fp8 (default: any host)")
+    parser.add_argument("--paraphrase-thinking", type=str, default=None,
+        help="How much a thinking model thinks before it rewrites: low, high, max (default: the model's own default)")
     parser.add_argument("--paraphrase-timeout", type=float, default=30.0,
         help="Timeout in seconds for paraphrase API calls (default: 30)")
     parser.add_argument("--paraphrase-workers", type=int, default=0,
@@ -445,12 +450,11 @@ def apply_synonym_replace(
     return " ".join(result_words), tokens_affected
 
 
-def _call_paraphrase_api(client, model_name: str, text: str, timeout: float, max_retries: int = 3) -> str:
-    """Call OpenAI-compatible API with retries and exponential backoff."""
+def _call_paraphrase_api(service: ChatService, text: str, timeout: float, max_retries: int = 3) -> str:
+    """Ask for a rewritten text, with retries and exponential backoff. An empty answer is a failure, not a rewrite."""
     for attempt in range(max_retries):
         try:
-            response = client.chat.completions.create(
-                model=model_name,
+            rewritten = service.ask(
                 messages=[
                     {
                         "role": "system",
@@ -463,8 +467,10 @@ def _call_paraphrase_api(client, model_name: str, text: str, timeout: float, max
                 ],
                 timeout=timeout,
                 temperature=0.7,
-            )
-            return response.choices[0].message.content.strip()
+            ).text.strip()
+            if not rewritten:
+                raise ValueError("empty answer")
+            return rewritten
         except Exception as e:
             if attempt < max_retries - 1:
                 time_mod.sleep(2 ** attempt)
@@ -549,8 +555,7 @@ def apply_paraphrase(
     attack_budget: float,
     tokenizer,
     rng: np.random.Generator,
-    client,
-    model_name: str,
+    service: ChatService,
     timeout: float,
 ) -> tuple[str, int]:
     """
@@ -566,7 +571,7 @@ def apply_paraphrase(
 
     words, left, right, region_tokens = result
     selected_text = " ".join(words[left : right + 1])
-    paraphrased = _call_paraphrase_api(client, model_name, selected_text, timeout)
+    paraphrased = _call_paraphrase_api(service, selected_text, timeout)
     attacked_text = _reconstruct_paraphrased(words, left, right, paraphrased)
 
     return attacked_text, region_tokens
@@ -784,8 +789,7 @@ def _run_paraphrase_attack(
     decoder: LLMWatermarkDecoder,
     attack_budget: float,
     seed: int,
-    client,
-    paraphrase_model: str,
+    service: ChatService,
     paraphrase_timeout: float,
     paraphrase_workers: int,
     verbose: bool,
@@ -821,7 +825,7 @@ def _run_paraphrase_attack(
 
     def _api_call(work_item):
         idx, selected_text, words, left, right, region_tokens = work_item
-        paraphrased = _call_paraphrase_api(client, paraphrase_model, selected_text, paraphrase_timeout)
+        paraphrased = _call_paraphrase_api(service, selected_text, paraphrase_timeout)
         attacked_text = _reconstruct_paraphrased(words, left, right, paraphrased)
         return idx, attacked_text, region_tokens
 
@@ -883,8 +887,7 @@ def evaluate_attacks(
     attacks: list[str],
     seed: int,
     word_pool: list[str] | None = None,
-    client=None,
-    paraphrase_model: str = "",
+    service: ChatService | None = None,
     paraphrase_timeout: float = 30.0,
     paraphrase_workers: int = 0,
     verbose: bool = False,
@@ -901,7 +904,7 @@ def evaluate_attacks(
         # Paraphrase has its own parallel path
         if attack_name == "paraphrase":
             records = _run_paraphrase_attack(
-                generations_df, decoder, attack_budget, seed, client, paraphrase_model,
+                generations_df, decoder, attack_budget, seed, service,
                 paraphrase_timeout, paraphrase_workers, verbose,
             )
             results[attack_name] = _read_and_score(records, decoder, originals, scorer)
@@ -1157,6 +1160,8 @@ def write_attack_config(settings: dict, scorer: Scorer, attacks: list[str], outp
             "attacks": attacks,
             "seed_offsets": {name: ATTACK_SEED_OFFSETS[name] for name in attacks},
             "paraphrase_model": settings.get("paraphrase_model"),
+            "paraphrase_provider": settings.get("paraphrase_provider"),
+            "paraphrase_thinking": settings.get("paraphrase_thinking"),
         },
         "scoring": {
             "distance": scorer.distance,
@@ -1201,7 +1206,10 @@ def write_results_txt(
         f"Length:      {scorer.describe()}",
         f"Budget:      {budget} ({budget * 100:.0f}% of tokens)",
         f"Seed:        {settings['seed']}",
-        *([f"Paraphrase:  {settings['paraphrase_model']}"] if settings.get("paraphrase_model") else []),
+        *([f"Paraphrase:  {settings['paraphrase_model']}"
+           + (f" at {settings['paraphrase_provider']}" if settings.get("paraphrase_provider") else "")
+           + (f", thinking {settings['paraphrase_thinking']}" if settings.get("paraphrase_thinking") else "")]
+          if settings.get("paraphrase_model") else []),
         "",
         "-" * 70,
         f"{'Attack':<16} {'Samples':>8} {'Skipped':>8} {'Match Rate':>12} {'Avg Dist':>10}",
@@ -1410,6 +1418,8 @@ def _attack_run(args: argparse.Namespace) -> tuple[dict, Scorer, pd.DataFrame, d
         "budget": args.attack_budget,
         "seed": args.seed,
         "paraphrase_model": args.paraphrase_model if "paraphrase" in args.attacks else None,
+        "paraphrase_provider": args.paraphrase_provider if "paraphrase" in args.attacks else None,
+        "paraphrase_thinking": args.paraphrase_thinking if "paraphrase" in args.attacks else None,
     }
 
     # Filter to rows with valid generated_text
@@ -1479,11 +1489,11 @@ def _attack_run(args: argparse.Namespace) -> tuple[dict, Scorer, pd.DataFrame, d
         if args.verbose:
             print(f"  Word pool: {len(word_pool)} words from NLTK corpus")
 
-    # Create OpenAI client for paraphrase
-    client = None
+    # The service that paraphrases
+    service = None
     if "paraphrase" in args.attacks:
-        from openai import OpenAI
-        client = OpenAI(base_url=args.api_base_url, api_key=args.api_key)
+        service = ChatService(args.paraphrase_model, args.api_key, args.api_base_url,
+                              args.paraphrase_provider, args.paraphrase_thinking)
 
     # ------------------------------------------------------------------
     # 6. Run attacks
@@ -1500,8 +1510,7 @@ def _attack_run(args: argparse.Namespace) -> tuple[dict, Scorer, pd.DataFrame, d
         attacks=args.attacks,
         seed=args.seed,
         word_pool=word_pool,
-        client=client,
-        paraphrase_model=args.paraphrase_model or "",
+        service=service,
         paraphrase_timeout=args.paraphrase_timeout,
         paraphrase_workers=args.paraphrase_workers,
         verbose=args.verbose,
@@ -1529,6 +1538,8 @@ def _rescore_run(args: argparse.Namespace) -> tuple[dict, Scorer, pd.DataFrame, 
         "budget": stored["attack"]["budget"],
         "seed": stored["attack"]["seed"],
         "paraphrase_model": stored["attack"].get("paraphrase_model"),
+        "paraphrase_provider": stored["attack"].get("paraphrase_provider"),
+        "paraphrase_thinking": stored["attack"].get("paraphrase_thinking"),
     }
     distance = args.distance or stored["scoring"]["distance"]
     if args.verbose:
