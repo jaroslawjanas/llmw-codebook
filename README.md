@@ -229,18 +229,19 @@ output/<model>_<dataset>_n<n>_u<u>_c-<generator>_<distance>_<timestamp>/
 ├── provenance.json   the command, the environment and a fingerprint of the code
 ├── results.txt       match rate, bit accuracy, TI corrections, timings
 ├── generations.csv   one row per scored text (see below)
-└── generations.txt   prompts and generated texts in readable form
+├── generations.txt   prompts and generated texts in readable form
+└── short_generations.csv   texts that ended before u tokens: kept, not scored
 ```
 
 The `<dataset>` part is empty with `--prompt` and is the file's base name for a local file. With `--output-dir <folder>` the files go to that folder instead, which lets a script name the run in advance.
 
-`config.json` also records what made the run: the versions of PyTorch and transformers, the Docker image when the run was started through `docker/run.sh`, the cards' names, a fingerprint of the code (one SHA-256 over `main.py`, `src/` and `scripts/`), and the Hub commits of the model and the dataset that were loaded (for a prompt file, its SHA-256). The record shows when a model or dataset on the Hub has changed between two runs; it does not prevent the change. Every results folder, including those of the analysis scripts, gets a `provenance.json` with the command line (an API key is left out), the image and the same code fingerprint.
+`config.json` also records what made the run: the versions of PyTorch and transformers, the Docker image when the run was started through `docker/run.sh`, the cards' names, a fingerprint of the code (one SHA-256 over `main.py`, `src/` and `scripts/`), and the Hub commits of the model and the dataset that were loaded (for a prompt file, its SHA-256). For a linear codebook it records the rank of the generator matrix and the number of draws it took (`linear_code`), and `ti_check` names what the [TI correction](#tokenization-inconsistency-ti-correction) compared. The record shows when a model or dataset on the Hub has changed between two runs; it does not prevent the change. Every results folder, including those of the analysis scripts, gets a `provenance.json` with the command line (an API key is left out), the image and the same code fingerprint.
 
 `generations.csv` and `generations.txt` are written in the order of the prompts, whatever the number of cards, so two runs of one command give the same files. The analysis scripts rely on that order: their seeded choices are drawn row by row.
 
 `generations.csv` has the columns `prompt_number` (the number `generations.txt` gives the prompt, 1 for the first), `prompt_text`, `codeword`, `watermark`, `decoded_codeword`, `retrieved_watermark`, `successful_watermark`, `distance`, `generated_token_ids`, `decoded_token_ids`, and `generated_text`. Here `watermark` is the embedded payload and `retrieved_watermark` the extracted one.
 
-Only texts that reach the full `u` tokens are scored. A text that hits end-of-sequence early is counted in "total prompts processed" but is excluded from the match rate and appears in neither `generations.csv` nor `generations.txt`.
+Only texts that reach the full `u` tokens are scored. A text that hits end-of-sequence early is counted in "total prompts processed" but is excluded from the match rate and appears in neither `generations.csv` nor `generations.txt`. It is kept in `short_generations.csv`, which is written even when it is empty: the prompt, the payload, the number of tokens generated, the tokens, and the bits the decoder reads from them. An analysis can then decide what such a text counts as.
 
 ## Python API
 
@@ -293,7 +294,7 @@ Two naming points: the scripts call the generator flag `--codebook-generation`, 
 | `matchrate_at_fpr.py` | Match rate at a target false-positive rate (FPR). Picks the distance threshold whose FPR on random bit sequences is closest to the target, then scores every run under `--output-root` that matches `n`, `u`, the metric and the generator, pooled per model. |
 | `auroc.py` | ROC curve and AUROC for one run: successfully recovered texts against random bit sequences. |
 | `combine_auroc.py` | Overlay several ROC curves in one plot. |
-| `attack_robustness.py` | Match rate under word deletion, word insertion, synonym replacement, and LLM paraphrasing at a given attack budget. Paraphrasing is on by default and needs an API. |
+| `attack_robustness.py` | Match rate under word deletion, word insertion, synonym replacement, and LLM paraphrasing at a given attack budget. Paraphrasing is on by default and needs an API. Every attacked text is saved with the tokens and bits read from it, so the same attacks can be scored again with another distance or length policy (`--from-attacks`). |
 | `compare_robustness.py` | Bar chart comparing attack results with Qu et al., Yoo et al., and Cohen et al. The baseline values are fixed to the paper's setting (20 bits, 200 tokens, 10% budget). |
 | `codebook_spread.py` | Nearest-neighbour distance statistics of a codebook. |
 | `spread_vs_n.py` | The same statistics swept over `n`, as a table and a plot. |
@@ -313,6 +314,19 @@ Two naming points: the scripts call the generator flag `--codebook-generation`, 
 - The judge and the paraphrasing service are outside this repository, so two runs of these two steps do not give the same texts.
 
 The insertion and synonym attacks need NLTK data (a tagger, WordNet and a word list). The Docker image holds fixed copies; outside Docker they are downloaded into `cache/nltk/` on first use.
+
+**Attacked texts are saved and can be scored again.** `attack_robustness.py` writes, next to `results.txt`:
+
+- `baseline.csv`: for every unattacked text, the tokens and bits the decoder reads from it and what the search found.
+- `detail_<attack>.csv`: for every attacked text, the original and the attacked text, the attacked tokens (`attacked_token_ids`) and the full read (`attacked_bits`), the search result, and two measured distances between the attacked read and the original read: `token_edit_distance` and `bit_edit_distance`. They show what an attack did to the text as the decoder sees it. A changed token can change two bits, its own and the next one, so the attack budget alone does not say how many bits moved.
+- `attack_config.json`: the run's watermark settings, the attack settings and the decoder used.
+
+`--from-attacks <folder>` scores such a folder again without attacking and without a tokenizer; `--distance`, `--length-policy` and `--short-reads` choose the decoder. Comparing decoders this way uses identical attacked texts, which the paraphrasing attack could not give twice. Each attack has its own random stream, so an attack produces the same texts whichever other attacks run beside it.
+
+An attacked text rarely gives exactly `u` bits, and what the decoder does then is part of the result. Every row names it in `length_policy`, with `read_length`, `query_length`, `cut_bits` and `padded_bits`:
+
+- `--length-policy cut` (default) searches the first `u` bits of a longer read; `full` searches the whole read and works with a Levenshtein distance only (`--no-truncate` is the older name for it).
+- A Levenshtein search takes a read shorter than `u` as it is. Hamming distance needs `u` bits: `--short-reads pad` (default) adds zeros at the end, `reject` does not search the read and counts a miss. The policy is then named `cut+pad` or `cut+reject`.
 
 ## Reproducing the paper
 
@@ -359,6 +373,10 @@ python scripts/attack_robustness.py --input-dir output/<run> --attack-budget 0.1
   --api-base-url https://openrouter.ai/api/v1 --paraphrase-model <model>
 
 python scripts/compare_robustness.py --input-dir output/word_attack_n20_u200_budget-0p1_<timestamp>
+
+# the same attacked texts under another decoder, without attacking again
+python scripts/attack_robustness.py --from-attacks output/word_attack_n20_u200_budget-0p1_<timestamp> \
+  --distance hamming
 ```
 
 **Extraction time.** Repeat both with `--u 200`:
@@ -448,6 +466,8 @@ The secret key appears in the codebook file name, in `config.json`, in `results.
 
 In a linear code, every codeword has the same nearest-neighbour Hamming distance, so all payloads get the same error tolerance. With independent random codewords some payloads end up unluckily close to a neighbour: at `n = 24`, `u = 127` and the default key, the minimum distance is 35 for the linear code versus a sampled minimum of 25 for RNG.
 
+The codewords of a linear code are all different exactly when its generator matrix has full rank over GF(2). The matrix is drawn from the secret key and then checked (`LinearCodeGenerator.generator_matrix()`). A draw of lower rank is thrown away and the next one is seeded by `linear-G-2`, then `linear-G-3`, and so on, so a key always leads to the same matrix; a key whose first draw is good keeps the codebook it always had. One draw fails with a chance of about 2<sup>n−u</sup>. `config.json` records the rank and the number of draws of every run.
+
 ### Search backends
 
 All three are exact brute-force searches.
@@ -458,7 +478,9 @@ All three are exact brute-force searches.
 
 ### Tokenization-inconsistency (TI) correction
 
-The extractor sees text, not token IDs, and re-tokenizing can change the number of tokens, which shifts every later bit. During generation, each sampled token is therefore checked with a decode–encode round trip; a token that changes the sequence length is masked and another is sampled from the same logits. The check compares token counts only, and after 100 rejected candidates the last one is kept. This needs no extra model calls and adds little to the generation time.
+The extractor sees text, not token IDs, and re-tokenizing can give other tokens than were generated. A bit is then read from another token than it was put into, and when the number of tokens changes, every later bit shifts. During generation, each sampled token is therefore checked with a decode–encode round trip; a token after which the generated tokens do not come back as the same token IDs is masked and another is sampled from the same logits. The same number of tokens is not enough to pass: until December 2026 the check compared counts only, and `config.json` now names the check in `ti_check`.
+
+If 100 candidates in a row fail, the first one (the model's own choice) is kept and the correction is switched off for the rest of that text, because with one token that does not round-trip every later check would fail as well. `results.txt` reports the number of such unresolved texts, and the number of texts whose tokens read back differently from the generated ones. The correction needs no extra model calls and adds little to the generation time.
 
 ### Multi-GPU
 
