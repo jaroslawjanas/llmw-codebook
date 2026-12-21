@@ -88,6 +88,14 @@ matched_run() {                  # matched_run MODEL DATASET BITS TOKENS BIAS PR
     generate "$OUT/$(short "$2")/u$4_bias$5${7:-}" "$1" "$2" "$3" "$4" "$5" "$6" "${@:8}"
 }
 
+# check_lengths: LENGTHS may hold cut and full; stop at anything else before the long part
+check_lengths() {
+    local length
+    for length in $LENGTHS; do
+        case "$length" in cut|full) ;; *) echo "STOPPED: unknown length '$length' in LENGTHS: cut, full or both" >&2; exit 2 ;; esac
+    done
+}
+
 # the attacked texts of a watermarked run and, attacked the same way, of the texts without a watermark;
 # settings of watermarked_run and BITS, TOKENS, ATTACKS, ATTACK_BUDGET, DISTANCE, PARAPHRASE_MODEL, _HOST, _THINKING, API_URL
 attacked_texts() {

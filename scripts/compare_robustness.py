@@ -8,6 +8,9 @@ match rates across attack types.
 Usage:
   python scripts/compare_robustness.py --input-dir output/word_attack_...
   python scripts/compare_robustness.py --input-dir output/word_attack_... --show
+
+  # two results of ours side by side, such as the two ways to read a text that has grown
+  python scripts/compare_robustness.py --input-dir A --label "Ours (cut)" --input-dir B --label "Ours (full)" --output C.png
 """
 
 from __future__ import annotations
@@ -61,20 +64,36 @@ BASELINES = {
 }
 
 
+# Ours in greens, the published methods in blue and greys
+OUR_COLORS = ["#4CAF50", "#1B5E20", "#A5D6A7"]
+BASELINE_COLORS = ["#2196F3", "#BDBDBD", "#9E9E9E"]
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Compare watermark robustness with published baselines"
     )
     parser.add_argument(
-        "--input-dir", type=str, required=True,
-        help="Path to word attack output directory (must contain results.txt)",
+        "--input-dir", type=str, action="append", required=True,
+        help="Path to word attack output directory (must contain results.txt); repeat it for more bars of ours",
+    )
+    parser.add_argument(
+        "--label", type=str, action="append", default=None,
+        help="Name in the legend, one per --input-dir (default for a single one: \"Ours (Levenshtein)\")",
     )
     parser.add_argument("--show", action="store_true", help="Display plot interactively")
     parser.add_argument(
         "--output", type=str, default=None,
-        help="Output PNG path (default: comparison.png in input-dir)",
+        help="Output PNG path (default: comparison.png in the first input-dir)",
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.label is None and len(args.input_dir) == 1:
+        args.label = ["Ours (Levenshtein)"]
+    if len(args.label or []) != len(args.input_dir) or len(set(args.label)) != len(args.label):
+        parser.error("give one --label per --input-dir, each a different one")
+    if len(args.input_dir) > len(OUR_COLORS):
+        parser.error(f"at most {len(OUR_COLORS)} --input-dir")
+    return args
 
 
 def parse_results_txt(results_path: str) -> dict[str, float]:
@@ -99,27 +118,28 @@ def parse_results_txt(results_path: str) -> dict[str, float]:
 
 
 def create_comparison_chart(
-    ours: dict[str, float],
+    ours: dict[str, dict[str, float]],
     output_path: str,
     show: bool = False,
 ) -> None:
-    """Create grouped bar chart comparing match rates."""
+    """Create grouped bar chart comparing match rates. ours: label -> attack -> match rate."""
     import matplotlib.patheffects as pe
     from matplotlib.patches import FancyBboxPatch
 
     # Only include attacks that we have data for
-    attacks = [a for a in ATTACKS if a in ours]
+    attacks = [a for a in ATTACKS if all(a in rates for rates in ours.values())]
 
     n_attacks = len(attacks)
-    n_methods = 1 + len(BASELINES)  # Ours + baselines
-    method_names = ["Ours (Levenshtein)"] + list(BASELINES.keys())
+    methods = {**ours, **BASELINES}
+    n_methods = len(methods)
+    method_names = list(methods)
 
     # Colors: modern flat palette matching the reference style
-    colors = ["#4CAF50", "#2196F3", "#BDBDBD", "#9E9E9E"]
+    colors = OUR_COLORS[:len(ours)] + BASELINE_COLORS
 
     x = np.arange(n_attacks)
-    width = 0.18
     gap = 0.02
+    width = 0.8 / n_methods - gap
 
     fig, ax = plt.subplots(figsize=(14, 2.8))
     fig.patch.set_facecolor("white")
@@ -127,12 +147,8 @@ def create_comparison_chart(
 
     # Collect all values per attack to find the best
     all_values: list[list[float]] = []
-    for i, method in enumerate(method_names):
-        if method not in BASELINES:
-            values = [ours.get(a, 0) for a in attacks]
-        else:
-            values = [BASELINES[method].get(a, 0) for a in attacks]
-        all_values.append(values)
+    for method in method_names:
+        all_values.append([methods[method].get(a, 0) for a in attacks])
 
     best_per_attack = [max(all_values[m][a] for m in range(n_methods)) for a in range(n_attacks)]
 
@@ -185,7 +201,7 @@ def create_comparison_chart(
     legend = ax.legend(
         legend_handles, method_names,
         loc="upper center",
-        bbox_to_anchor=(0.5, 1.08),
+        bbox_to_anchor=(0.5, 1.17),
         ncol=n_methods,
         frameon=False,
         fontsize=9,
@@ -206,21 +222,21 @@ def create_comparison_chart(
 def main():
     args = parse_args()
 
-    results_path = os.path.join(args.input_dir, "results.txt")
-    if not os.path.exists(results_path):
-        print(f"Error: {results_path} not found")
-        sys.exit(1)
+    ours: dict[str, dict[str, float]] = {}
+    for label, input_dir in zip(args.label, args.input_dir):
+        results_path = os.path.join(input_dir, "results.txt")
+        if not os.path.exists(results_path):
+            print(f"Error: {results_path} not found")
+            sys.exit(1)
+        ours[label] = parse_results_txt(results_path)
+        if not ours[label]:
+            print(f"Error: Could not parse any match rates from {results_path}")
+            sys.exit(1)
+        print(f"{label}: match rates from {input_dir}")
+        for attack, rate in ours[label].items():
+            print(f"  {attack}: {rate:.1f}%")
 
-    ours = parse_results_txt(results_path)
-    if not ours:
-        print("Error: Could not parse any match rates from results.txt")
-        sys.exit(1)
-
-    print(f"Parsed match rates from: {args.input_dir}")
-    for attack, rate in ours.items():
-        print(f"  {attack}: {rate:.1f}%")
-
-    output_path = args.output or os.path.join(args.input_dir, "comparison.png")
+    output_path = args.output or os.path.join(args.input_dir[0], "comparison.png")
     create_comparison_chart(ours, output_path, show=args.show)
 
 

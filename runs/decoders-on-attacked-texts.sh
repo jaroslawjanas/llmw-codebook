@@ -22,6 +22,7 @@ TOKENS=${TOKENS:-200}                                        # length of a text
 BIAS=${BIAS:-6}                                              # strength of the watermark (delta)
 LAMBDAS=${LAMBDAS:-"1 1.5 2 3"}                              # cost of an inserted or deleted bit; 1 is the standard Levenshtein distance
 DISTANCE=${DISTANCE:-levenshtein-triton}                     # of the check named above; attack-robustness makes the same step
+LENGTHS=${LENGTHS:-"cut full"}                               # how a read longer than TOKENS is searched: cut to its first TOKENS bits (the paper) or in full
 ATTACKS=${ATTACKS:-"deletion insertion synonym paraphrase"}  # paraphrase calls a paid outside service
 ATTACK_BUDGET=${ATTACK_BUDGET:-0.1}                          # share of the tokens that is changed
 PARAPHRASE_MODEL=${PARAPHRASE_MODEL:-z-ai/glm-5.3-flash}     # name at the service; the paper's was openai/gpt-oss-120b
@@ -35,11 +36,12 @@ MAIN_OPTIONS=${MAIN_OPTIONS:-}                               # more options of m
 
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 
+check_lengths
 attacked_texts
 show grep -E "^(Attack|No Attack|deletion|insertion|synonym|paraphrase) " "$OUT/attacks/watermarked/results.txt"
-for policy in cut full; do
+for length in $LENGTHS; do
     # shellcheck disable=SC2086
-    step "$RESULTS/$policy" python scripts/choose_indel_cost.py \
+    step "$RESULTS/$length" python scripts/choose_indel_cost.py \
         --attacked "$OUT/attacks/watermarked" --attacked-negatives "$OUT/attacks/unwatermarked" \
-        --length-policy "$policy" --indel-costs $LAMBDAS --fpr-target "$FPR"
+        --length-policy "$length" --indel-costs $LAMBDAS --fpr-target "$FPR"
 done

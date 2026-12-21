@@ -315,7 +315,7 @@ A text generated without a watermark depends only on the model, the prompts and 
 | `auroc.py` | ROC curve and AUROC for one run: texts found (right ID, unique nearest) over all scored texts, against generated and/or random negatives (`--negatives`, `--negatives-root`). With both, `roc_curve.csv` holds the generated curve and `roc_curve_random.csv` the random one. |
 | `combine_auroc.py` | Overlay several ROC curves in one plot. |
 | `attack_robustness.py` | Match rate under word deletion, word insertion, synonym replacement, and LLM paraphrasing at a given attack budget. Paraphrasing is on by default and needs an API. Every attacked text is saved with the tokens and bits read from it, so the same attacks can be scored again with another distance or length policy (`--from-attacks`). |
-| `compare_robustness.py` | Bar chart comparing attack results with Qu et al., Yoo et al., and Cohen et al. The baseline values are fixed to the paper's setting (20 bits, 200 tokens, 10% budget). |
+| `compare_robustness.py` | Bar chart comparing attack results, one or several (`--input-dir`, `--label`), with Qu et al., Yoo et al., and Cohen et al. The baseline values are fixed to the paper's setting (20 bits, 200 tokens, 10% budget). |
 | `codebook_spread.py` | Nearest-neighbour distance statistics of a codebook. |
 | `spread_vs_n.py` | The same statistics swept over `n`, as a table and a plot. |
 | `benchmark_search.py` | Codebook search time per query. With a Levenshtein distance it times the best match and the runner-up, as the evaluation scripts search (`--top-k 1` for the best match only). |
@@ -371,7 +371,7 @@ Each experiment is a script in `runs/`; [Running in Docker](#running-in-docker) 
 | `match-rate-payload-sizes` | Match rate for 16, 20 and 24 bits on OpenGen | Table II |
 | `match-rate-across-models` | Match rate at FPR ≤ 1% for six models on Essays and HC3 | Table III |
 | `extraction-time` | Search time per read | Table IV |
-| `attack-robustness` | Word deletion, insertion, synonyms and paraphrasing | Fig. 2 |
+| `attack-robustness` | Word deletion, insertion, synonyms and paraphrasing; reads that grew are searched cut to `u` bits and in full (`LENGTHS`) | Fig. 2 (cut) |
 | `roc-curves` | ROC curves and AUROC | Appendix, AUROC |
 | `codebook-spread` | Linear against RNG codebooks | Appendix, codebook spread |
 | `tokenization-overhead` | Time of the round-trip check | Appendix, TI correction |
@@ -434,6 +434,10 @@ python scripts/compare_robustness.py --input-dir output/word_attack_n20_u200_bud
 # the same attacked texts under another decoder, without attacking again
 python scripts/attack_robustness.py --from-attacks output/word_attack_n20_u200_budget-0p1_<timestamp> \
   --distance hamming
+
+# and with the reads that grew searched in full, not cut to their first u bits (Levenshtein distances only)
+python scripts/attack_robustness.py --from-attacks output/word_attack_n20_u200_budget-0p1_<timestamp> \
+  --distance levenshtein-triton --length-policy full
 
 # thresholds per attack from the texts without a watermark, attacked the same way
 python scripts/attack_robustness.py --input-dir output/<bias-0 run> --attack-budget 0.1 \
