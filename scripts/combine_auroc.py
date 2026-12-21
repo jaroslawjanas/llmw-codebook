@@ -44,7 +44,12 @@ def load_roc_csv(input_dir: Path) -> pd.DataFrame | None:
     if not csv_path.exists():
         print(f"Warning: roc_curve.csv not found in {input_dir}")
         return None
-    return pd.read_csv(csv_path)
+    df = pd.read_csv(csv_path)
+    if "negatives" in df.columns:
+        # auroc_bch.py (bch branch) writes one curve per source of negatives into this file;
+        # keep the first, the generated ones when there are any, as auroc.py's roc_curve.csv does
+        df = df[df["negatives"] == df["negatives"].iloc[0]].reset_index(drop=True)
+    return df
 
 
 def extract_auroc_from_results(input_dir: Path) -> float | None:
@@ -55,7 +60,8 @@ def extract_auroc_from_results(input_dir: Path) -> float | None:
     try:
         for line in txt_path.read_text(encoding="utf-8").splitlines():
             if line.strip().startswith("AUROC:"):
-                return float(line.split(":", 1)[1].strip())
+                # "AUROC: 0.998123  (generated negatives: 1850, ...)": the first one is roc_curve.csv's
+                return float(line.split(":", 1)[1].split()[0])
     except Exception:
         pass
     return None
@@ -69,11 +75,12 @@ def compute_auroc_from_csv(df: pd.DataFrame) -> float:
 
 
 def find_1pct_point(df: pd.DataFrame) -> tuple[float, float] | None:
-    """Find (fpr, tpr) closest to 1% FPR."""
-    fpr = df["fpr"].to_numpy()
-    tpr = df["tpr"].to_numpy()
-    idx = np.argmin(np.abs(fpr - 0.01))
-    return float(fpr[idx]), float(tpr[idx])
+    """The point of the largest threshold whose FPR is at most 1%, as in the evaluation rules."""
+    allowed = df[df["fpr"] <= 0.01]
+    if allowed.empty:
+        return None
+    best = allowed.loc[allowed["tpr"].idxmax()]
+    return float(allowed.loc[allowed["tpr"] == best["tpr"], "fpr"].max()), float(best["tpr"])
 
 
 def shorten_label(name: str) -> str:
@@ -174,18 +181,11 @@ def main() -> None:
 
     # No diagonal reference — all curves are near-perfect, random baseline is off-scale
 
-    # Fixed y-axis zoom from 0.9992 to just above 1.0
-    y_min = 0.9992
-    y_top = 1.00002
-    ax.set_ylim(y_min, y_top)
-
-    # Explicit ticks every 0.0002 from 0.9992 to 1.0
-    step = 0.0002
-    tick_vals = np.arange(y_min, 1.0 + step, step)
-    tick_vals = tick_vals[tick_vals <= 1.0]
-    if 1.0 not in tick_vals:
-        tick_vals = np.append(tick_vals, 1.0)
-    ax.set_yticks(np.sort(tick_vals))
+    # Zoom to the curves: from just below the lowest one at any FPR above 0 up to 1. (A fixed window
+    # hides a curve below it: TPR is taken over all scored texts, so it ends at the recovery rate.)
+    span = max(1.0 - global_min_tpr, 0.0005)
+    ax.set_ylim(max(0.0, 1.0 - 1.15 * span), 1.0 + 0.03 * span)
+    ax.ticklabel_format(axis="y", useOffset=False)   # 0.9995, not "-0.0005 + 1"
 
     ax.set_xlim(0, 1)
     ax.set_xlabel("False Positive Rate", fontsize=22)

@@ -691,8 +691,8 @@ def record(*flags):
 def rules(device="cuda"):
     """The evaluation rules: Wilson intervals, the threshold rule, the three outcomes, and the runner-up search."""
     from rapidfuzz.distance import Levenshtein
-    from scripts.utils.evaluation import (acceptable, false_positives, format_rate, outcomes, threshold_at_most,
-                                          wilson_interval)
+    from scripts.utils.evaluation import (acceptable, false_positives, format_rate, outcomes, paired_difference,
+                                          threshold_at_most, wilson_interval)
     from scripts.utils.search import search_with_runner_up
     from src.codebooks import CodebookBase, CodebookHamming, CodebookLevenshtein
 
@@ -724,6 +724,17 @@ def rules(device="cuda"):
     counts = outcomes(true, found, distances, acceptable(distances, runner_up), 10)
     assert counts == {"scored": 5, "correct": 1, "wrong": 1, "rejected": 3, "ties": 1, "not_searched": 1}, counts
     print("  outcomes: a tie and a read that was not searched are rejections; the three add up")
+
+    # two decoders on the same 84 texts, 19 of them right only with the first
+    first, second = np.arange(84) < 77, np.arange(84) < 58
+    once = paired_difference(first, second, np.arange(84))
+    assert (once["only_a"], once["only_b"], round(once["difference"], 4)) == (19, 0, 0.2262), once
+    assert 0.12 < once["interval95"][0] < 0.16 and 0.29 < once["interval95"][1] < 0.34, once
+    # every text twice under the same prompt says nothing new, so the interval must not shrink
+    twice = paired_difference(np.repeat(first, 2), np.repeat(second, 2), np.repeat(np.arange(84), 2))
+    assert twice["interval95"] == once["interval95"] and twice["prompts"] == 84, twice
+    assert paired_difference(first, first, np.arange(84))["interval95"] == [0.0, 0.0]
+    print("  paired differences: the known case; repeated texts of a prompt do not narrow the interval")
 
     # the runner-up distance of every back end against a plain computation, ties included
     base = CodebookBase(n=SEARCH_N, u=24, secret_key=KEY, generator_cls=_generator("linear"), generator_kwargs={})

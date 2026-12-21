@@ -18,7 +18,8 @@ Split by prompt number, the same for every decoder and setting:
 - odd prompt numbers are the validation half: their negatives set each decoder's threshold in
   each setting (FPR at most --fpr-target), and their watermarked texts choose λ;
 - even prompt numbers are the held-out half: the report gives their three outcomes (correct ID,
-  wrong ID, rejected) at that threshold, the FPR of their negatives, and the search time.
+  wrong ID, rejected) at that threshold, the FPR of their negatives, every lambda against
+  lambda = 1 and against Hamming on the same texts (a bootstrap by prompt), and the search time.
 
 Rule for λ: the largest mean, over the settings, of the validation share of correct IDs at the
 threshold; a tie goes to the smaller mean share of wrong IDs, then to the smaller λ. The revision
@@ -64,9 +65,11 @@ from scripts.utils.evaluation import (
     accepted,
     calibration_mask,
     false_positives,
+    format_difference,
     format_rate,
     outcome_record,
     outcomes,
+    paired_difference,
     rate_record,
     threshold_at_most,
 )
@@ -316,6 +319,8 @@ def evaluate(positives: pd.DataFrame, negatives: pd.DataFrame, target: float) ->
     result["_correct"] = accepted(d, unique, threshold.value) & found_right
     result["_correct_no_threshold"] = accepted(d, unique, None) & found_right
     result["_held_out"] = ~validation
+    # a prompt belongs to its source: prompt 7 of two datasets is two prompts
+    result["_prompt"] = (pos["source"].astype(str) + "#" + pos["prompt_number"].astype(str)).to_numpy()
     return result
 
 
@@ -339,13 +344,27 @@ def choose(costs: list[float], names: dict[float, str], results: dict) -> tuple[
 # Output
 # ---------------------------------------------------------------------------
 
-def paired(results: dict, a: str, b: str, setting: str, key: str) -> tuple[int, int, int]:
-    """Held-out texts correct under a but not b, under b but not a, and the number of held-out texts."""
+def paired(results: dict, a: str, b: str, setting: str, key: str) -> dict:
+    """Decoder a against decoder b on the held-out texts of a setting (see paired_difference)."""
     ra, rb = results[a][setting], results[b][setting]
     mask = ra["_held_out"]
-    only_a = int((ra[key] & ~rb[key] & mask).sum())
-    only_b = int((rb[key] & ~ra[key] & mask).sum())
-    return only_a, only_b, int(mask.sum())
+    return paired_difference(ra[key][mask], rb[key][mask], ra["_prompt"][mask])
+
+
+def paired_comparisons(results: dict, names: dict[float, str]) -> list[dict]:
+    """Every lambda against lambda = 1 and against Hamming, in every setting, with and without the threshold."""
+    rows = []
+    for reference in (names.get(1.0), "hamming"):
+        if reference not in results:
+            continue
+        for name in names.values():
+            if name == reference:
+                continue
+            for setting in results[name]:
+                rows.append({"decoder": name, "against": reference, "setting": setting,
+                             "at_threshold": paired(results, name, reference, setting, "_correct"),
+                             "no_threshold": paired(results, name, reference, setting, "_correct_no_threshold")})
+    return rows
 
 
 def write_outputs(args, sources, decoders, names, results, timing, chosen, scores, texts, save_dir):
@@ -395,15 +414,15 @@ def write_outputs(args, sources, decoders, names, results, timing, chosen, score
                          f"wrong {format_rate(free['wrong'], free['scored'])}")
     lines.append("")
 
-    comparisons = [c for c in (names.get(1.0), "hamming") if c in results and c != names[chosen]]
+    comparisons = paired_comparisons(results, names)
     if comparisons:
-        lines.append("PAIRED (held-out texts): correct with the chosen decoder only / with the other only")
-        for other in comparisons:
-            for setting in settings:
-                a1, b1, n1 = paired(results, names[chosen], other, setting, "_correct")
-                a2, b2, _ = paired(results, names[chosen], other, setting, "_correct_no_threshold")
-                lines.append(f"  {names[chosen]} vs {other}, {setting}: at the threshold {a1} / {b1}; "
-                             f"without one {a2} / {b2} (of {n1} texts)")
+        lines += ["PAIRED (held-out texts): share of correct IDs, first decoder minus second, on the same texts;",
+                  "95% interval from a bootstrap by prompt. An interval that holds 0 shows no difference."]
+        for row in comparisons:
+            mark = "  <- chosen" if row["decoder"] == names[chosen] else ""
+            lines.append(f"  {row['decoder']} against {row['against']}, {row['setting']}{mark}")
+            lines.append(f"      at the threshold:    {format_difference(row['at_threshold'])}")
+            lines.append(f"      without a threshold: {format_difference(row['no_threshold'])}")
         lines.append("")
 
     lines.append("SEARCH TIME per read (this machine; positives and negatives of every setting)")
@@ -426,6 +445,7 @@ def write_outputs(args, sources, decoders, names, results, timing, chosen, score
                "chosen": {"indel_cost": chosen, "decoder": names[chosen], **scores[chosen]},
                "validation_scores": {f"{c:g}": s for c, s in scores.items()},
                "results": public,
+               "paired": comparisons,
                "search_time": {name: {**t, "ms_per_read": t["seconds"] / max(t["reads"], 1) * 1000}
                                for name, t in timing.items()},
                "sources": {"unedited": args.unedited, "unedited_negatives": args.unedited_negatives,

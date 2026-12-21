@@ -12,6 +12,9 @@
   test (measure the false positive rate). Random negatives, which have no prompt, are split by
   their position the same way.
 - Every rate goes with its counts and a 95% Wilson interval.
+- Two decoders scored on the same texts are compared text by text: the difference of their rates
+  gets a 95% interval from a bootstrap that draws whole prompts. Two Wilson intervals side by side
+  would ignore that both rates rise and fall with the same easy and hard prompts.
 """
 
 from __future__ import annotations
@@ -63,6 +66,46 @@ def rate_record(k: int, n: int) -> dict:
         "rate": (k / n) if n > 0 else None,
         "wilson95": [interval[0], interval[1]] if interval else None,
     }
+
+
+def paired_difference(correct_a, correct_b, prompts, seed: int = 42, draws: int = 10_000) -> dict:
+    """How much more often decoder a is right than decoder b on the same texts.
+
+    correct_a and correct_b say, text by text, whether each decoder was right; prompts names the
+    prompt of each text. The interval is the middle 95% of the difference over `draws` samples of
+    whole prompts (with replacement, as many prompts as there are), so several texts of one prompt
+    are drawn together and do not count as independent.
+    """
+    a = np.asarray(correct_a, dtype=bool)
+    b = np.asarray(correct_b, dtype=bool)
+    _, group = np.unique(np.asarray(prompts).astype(str), return_inverse=True)
+    if not a.shape == b.shape == group.shape:
+        raise ValueError(f"different numbers of texts: {a.shape[0]}, {b.shape[0]}, {group.shape[0]}")
+    texts = int(a.shape[0])
+    result = {"only_a": int((a & ~b).sum()), "only_b": int((b & ~a).sum()), "texts": texts,
+              "prompts": 0, "difference": None, "interval95": None}
+    if texts == 0:
+        return result
+    groups = int(group.max()) + 1
+    gain = np.bincount(group, weights=a.astype(np.float64) - b.astype(np.float64), minlength=groups)
+    size = np.bincount(group, minlength=groups).astype(np.float64)
+    rng = np.random.default_rng(seed)
+    differences = []
+    for start in range(0, draws, 500):   # in blocks, to keep the drawn index table small
+        drawn = rng.integers(0, groups, size=(min(500, draws - start), groups))
+        differences.append(gain[drawn].sum(axis=1) / size[drawn].sum(axis=1))
+    low, high = np.percentile(np.concatenate(differences), [2.5, 97.5])
+    result.update(prompts=groups, difference=float(gain.sum() / texts), interval95=[float(low), float(high)])
+    return result
+
+
+def format_difference(record: dict) -> str:
+    """'+22.62 points [+13.10, +32.14] (19 only the first, 0 only the second, of 84)'."""
+    if record["difference"] is None:
+        return "n/a (no texts)"
+    low, high = record["interval95"]
+    return (f"{record['difference'] * 100:+.2f} points [{low * 100:+.2f}, {high * 100:+.2f}] "
+            f"({record['only_a']} only the first, {record['only_b']} only the second, of {record['texts']})")
 
 
 # ---------------------------------------------------------------------------
