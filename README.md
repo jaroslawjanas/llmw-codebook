@@ -62,7 +62,7 @@ The redundancy `u − n` is what makes this reliable. With the default secret ke
 | Variant | How to run it | Best for | Trade-off |
 |---|---|---|---|
 | Codebook + Levenshtein (recommended when texts may be edited) | `--distance levenshtein-triton` (GPU) or `--distance levenshtein` (CPU) | Robustness to word deletion and light paraphrasing | Slower search; lower match rate than Hamming on unmodified text from instruction-tuned models; word insertion remains hard |
-| Codebook + weighted Levenshtein | `--distance wlev-<λ>-triton` (GPU) or `--distance wlev-<λ>` (CPU) | Edited texts, with a shift of the alignment made dearer than a flipped bit (λ chosen on validation texts, see [Weighted Levenshtein](#weighted-levenshtein-λ)) | Slower search than standard Levenshtein; λ has to be chosen |
+| Codebook + weighted Levenshtein | `--distance wlev-<λ>-triton` (GPU) or `--distance wlev-<λ>` (CPU) | A middle way between the two above: an inserted or deleted bit costs `λ` instead of 1, so an unrelated codeword cannot look close through a shift alone, while real shifts are still followed (choose `λ` on validation texts, see [Weighted Levenshtein](#weighted-levenshtein-λ)) | Slower search than standard Levenshtein; `λ` has to be chosen |
 | Codebook + Hamming | `--distance hamming` (the default) | Speed and the highest match rate on unmodified text | One inserted or deleted token shifts every later bit |
 | BCH, no codebook | [`bch` branch](https://github.com/jaroslawjanas/llmw-codebook/tree/bch) | Payloads too large for a codebook (e.g. 32 bits) | Lower accuracy and robustness, especially on instruction-tuned models |
 
