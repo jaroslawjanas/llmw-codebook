@@ -9,6 +9,10 @@
     python docker/check_env.py outputs [--files-only] DIR ...
                                                  each folder is a complete run of main.py or scripts/re_search.py, and
                                                  every payload in it was found again (--files-only: not the payloads)
+    python docker/check_env.py attacks DIR AGAIN [OTHER]
+                                                 DIR is a complete output of scripts/attack_robustness.py; AGAIN, its saved
+                                                 attacks scored a second time with the same decoder, gives the same answers;
+                                                 OTHER, scored with another decoder, holds the same attacked texts and bits
 
 Not part of docker/check.sh (slow, or they need the network). Run them when a
 package version changes:
@@ -61,6 +65,9 @@ CODEBOOKS = (("linear", 10, 127), ("linear", 10, 200), ("rng", 10, 127), ("bch",
 SEARCH_N = 10
 SEARCH_SIZES = (60, 127, 180, 200)
 SEARCH_QUERIES = 24
+
+# (n, u) of the linear codebooks in the README's commands for the paper's results.
+PAPER_SIZES = ((16, 127), (20, 127), (24, 127), (16, 200), (20, 200), (24, 200), (32, 127), (32, 200))
 
 
 def _fixture(path):
@@ -154,6 +161,25 @@ def _search_queries(bits, u):
     return same_length, edited
 
 
+def _longer_queries(bits, u):
+    """Noisy copies of codebook rows with 1 to 9 bits added, as a text reads after words were inserted.
+
+    The search on the card picks its kernel by the number of 64-bit blocks of the query,
+    so a query longer than u can need another kernel than the codebook's own length does
+    (69 bits against a 60-bit codebook: two blocks, not one).
+    """
+    rows = _draws(f"long-row-u{u}", SEARCH_QUERIES, bits.shape[0])
+    out = []
+    for q, row in enumerate(rows):
+        query = bits[row].tolist()
+        for position in _draws(f"long-flip-u{u}-q{q}", 2 + q % 5, u):
+            query[position] ^= 1
+        for position in _draws(f"long-add-u{u}-q{q}", 1 + q % 9, u):
+            query.insert(position, (position + q) % 2)
+        out.append(np.array(query, dtype=np.uint8))
+    return out
+
+
 def _search_distances(device):
     """Nearest-codeword distances of every backend, and of a plain computation, per codeword length.
 
@@ -170,11 +196,14 @@ def _search_distances(device):
                                 cache_dir=folder, workers=1)
             bits = np.unpackbits(base.packed_codes, axis=1, bitorder="big")[:, :u]
             same_length, edited = _search_queries(bits, u)
+            longer = _longer_queries(bits, u)
 
             as_text = ["".join(map(str, row)) for row in bits.tolist()]
             plain_hamming = [int((bits != query).sum(axis=1).min()) for query in same_length]
             plain_edit = [min(Levenshtein.distance("".join(map(str, query.tolist())), row) for row in as_text)
                           for query in edited]
+            plain_longer = [min(Levenshtein.distance("".join(map(str, query.tolist())), row) for row in as_text)
+                            for query in longer]
 
             hamming = CodebookHamming(base)
             numba = CodebookLevenshtein(base)
@@ -189,11 +218,26 @@ def _search_distances(device):
             result["numba_batch"] = [int(d) for d in np.asarray(batch).reshape(-1)]
             _, _, two_best = numba.find_closest_match_batch(edited, top_k=2)
             result["numba_two_best"] = [[int(d) for d in row] for row in np.asarray(two_best)]
+            # queries longer than the codeword: what --length-policy full searches after an insertion
+            result["longer_lengths"] = sorted({len(query) for query in longer})
+            result["plain_longer"] = plain_longer
+            result["numba_longer"] = [numba.find_closest_match(query)[2] for query in longer]
+            _, _, batch = numba.find_closest_match_batch(longer)
+            result["numba_longer_batch"] = [int(d) for d in np.asarray(batch).reshape(-1)]
             if device == "cuda":
+                from scripts.utils import multi_gpu_triton_batch_search
                 triton = CodebookLevenshteinTriton(base, device="cuda")
                 result["triton"] = [triton.find_closest_match(query)[2] for query in edited]
                 _, _, batch = triton.find_closest_match_batch(edited)
                 result["triton_batch"] = [int(d) for d in np.asarray(batch).reshape(-1)]
+                result["triton_longer"] = [triton.find_closest_match(query)[2] for query in longer]
+                _, _, batch = triton.find_closest_match_batch(longer)
+                result["triton_longer_batch"] = [int(d) for d in np.asarray(batch).reshape(-1)]
+                # the search over several cards deals the queries out in turn and puts the answers
+                # back in order; two searches on this one card run that code with mixed lengths
+                second = CodebookLevenshteinTriton(base, device="cuda")
+                _, _, batch = multi_gpu_triton_batch_search([triton, second], edited + longer)
+                result["triton_two_searches"] = [int(d) for d in np.asarray(batch).reshape(-1)]
             out[f"u{u}"] = result
     return out
 
@@ -280,6 +324,36 @@ def _loader_keeps_bit_strings():
     print("  result files: bit strings that start with zeros are read back unchanged")
 
 
+def _linear_matrices_have_full_rank():
+    """The generator matrix of a linear codebook has rank n over GF(2), so its 2^n codewords all differ.
+
+    A codebook that comes from the cache is not generated again, so this does not rely on
+    generate(): it draws the matrices of the paper's sizes with the paper's key and checks them.
+    """
+    from src.codebooks import LinearCodeGenerator
+    from src.codebooks.generation import gf2_rank
+    # over the real numbers these three rows are independent; over GF(2) the third is the XOR of the others
+    assert gf2_rank(np.array([[1, 1, 0], [0, 1, 1], [1, 0, 1]], dtype=np.uint8)) == 2, "gf2_rank is not a GF(2) rank"
+    for n, u in PAPER_SIZES:
+        matrix, draws = LinearCodeGenerator(n=n, u=u, secret_key=KEY).generator_matrix()
+        assert matrix.shape == (n, u) and gf2_rank(matrix) == n, f"n={n}, u={u}: the generator matrix has rank below n"
+        assert draws == 1, (f"n={n}, u={u}: the matrix was drawn {draws} times; the paper's codebooks came from "
+                            f"the first draw, so this would be another codebook")
+    print(f"  generator matrices of {len(PAPER_SIZES)} paper sizes: rank n, each from its first draw")
+    # n = u, where most first draws fail: the next draw must be taken, and the codewords must differ
+    redrawn = 0
+    for key in range(30):
+        generator = LinearCodeGenerator(n=8, u=8, secret_key=f"rank-check-{key}")
+        matrix, draws = generator.generator_matrix()
+        assert gf2_rank(matrix) == 8, f"key rank-check-{key}: a matrix of rank below n was accepted"
+        if draws > 1 and not redrawn:
+            bits = (((np.arange(256)[:, None] >> np.arange(7, -1, -1)[None, :]) & 1) @ matrix) % 2
+            assert len({tuple(row) for row in bits.tolist()}) == 256, "a redrawn matrix gives equal codewords"
+        redrawn += draws > 1
+    assert redrawn, "no key needed a second draw at n = u, so the redraw was not exercised"
+    print(f"  at n = u = 8, {redrawn} of 30 keys needed another draw: every final matrix has rank n")
+
+
 def reference():
     stored = _fixture(REFERENCE)
     got = _codebook_hashes()
@@ -291,6 +365,7 @@ def reference():
     assert _prompt_order() == stored["prompt_order_seed42"], "seed 42 gives another prompt order than stored"
     print("  prompt order for seed 42: as stored")
     _loader_keeps_bit_strings()
+    _linear_matrices_have_full_rank()
 
 
 def paper_row():
@@ -365,12 +440,24 @@ def search(device="cuda"):
             a <= b for a, b in result["numba_two_best"]), f"{size}: Numba's two best matches are wrong"
         assert result["plain_hamming"] == stored[size]["hamming"], f"{size}: Hamming distances differ from the stored ones"
         assert result["plain_levenshtein"] == stored[size]["levenshtein"], f"{size}: edit distances differ from the stored ones"
+        assert result["numba_longer"] == result["plain_longer"], (
+            f"{size}: Numba and rapidfuzz disagree on queries longer than the codeword")
+        assert result["numba_longer_batch"] == result["plain_longer"], (
+            f"{size}: Numba's batch search and rapidfuzz disagree on queries longer than the codeword")
         line = f"  {size}: Faiss = plain Hamming, Numba (single and batch) = rapidfuzz"
         if device == "cuda":
             assert result["triton"] == result["numba"], f"{size}: Triton and Numba disagree"
             assert result["triton_batch"] == result["numba"], f"{size}: Triton (batch) and Numba disagree"
+            assert result["triton_longer"] == result["plain_longer"], (
+                f"{size}: Triton and rapidfuzz disagree on queries longer than the codeword")
+            assert result["triton_longer_batch"] == result["plain_longer"], (
+                f"{size}: Triton (batch) and rapidfuzz disagree on queries longer than the codeword")
+            assert result["triton_two_searches"] == result["plain_levenshtein"] + result["plain_longer"], (
+                f"{size}: the search shared between two Triton searches returns other distances, or in another order")
             line += " = Triton"
-        print(line + f" ({len(result['numba'])} queries each)")
+        lengths = result["longer_lengths"]
+        print(line + f" ({len(result['numba'])} queries each; also {len(result['plain_longer'])} queries of "
+              f"{lengths[0]} to {lengths[-1]} bits)")
     _single_search_uses_one_thread()
 
 
@@ -426,9 +513,79 @@ def outputs(*folders):
         config = _fixture(os.path.join(folder, "config.json"))
         matched = sum(row.get("successful_watermark") == "True" for row in rows)
         print(f"  {folder}: {len(rows)} texts, {matched} matched, distance {config['watermark']['distance']}")
+        # A run of main.py (a re_search.py copy has no token columns): the decoder must read
+        # the tokens that were generated, and no prompt may be missing from the files.
+        if "generated_token_ids" in rows[0] and config["watermark"].get("ti_check") == "token_ids":
+            import ast
+            changed = sum(ast.literal_eval(row["generated_token_ids"]) != ast.literal_eval(row["decoded_token_ids"])
+                          for row in rows)
+            with open(os.path.join(folder, "results.txt"), encoding="utf-8") as f:
+                summary = f.read()
+            unresolved = int(summary.split("could not resolve:")[1].split()[0])
+            assert changed <= unresolved, (
+                f"{folder}: {changed} text(s) read back as other tokens than were generated, but only "
+                f"{unresolved} were reported as unresolved by the TI correction")
+            short_path = os.path.join(folder, "short_generations.csv")
+            assert os.path.isfile(short_path), f"{folder}: short_generations.csv is missing"
+            with open(short_path, newline="", encoding="utf-8") as f:
+                short = list(csv.DictReader(f))
+            assert all(len(row["decoded_codeword"]) == int(row["tokens_generated"]) < config["watermark"]["u"]
+                       for row in short), f"{folder}: a row of short_generations.csv is not a short text"
+            prompts = config["generation"]["n_prompts"]
+            assert len(rows) + len(short) == prompts, (
+                f"{folder}: {len(rows)} scored and {len(short)} short texts for {prompts} prompts")
+            print(f"    tokens read back as generated in {len(rows) - changed} of {len(rows)} texts "
+                  f"({unresolved} unresolved); {len(short)} short text(s) kept in short_generations.csv")
         # a text that ended before u tokens is left out of the file, so fewer rows than prompts is normal
         assert files_only or matched == len(rows), (
             f"{folder}: the payload of {len(rows) - matched} text(s) was not found again")
+
+
+def attacks(first, again, other=None):
+    """An output of scripts/attack_robustness.py is complete, and its saved attacks score the same a second time."""
+    import csv
+    from rapidfuzz.distance import Levenshtein
+    csv.field_size_limit(10 ** 9)
+
+    def table(folder, name):
+        path = os.path.join(folder, name)
+        assert os.path.isfile(path), f"{path} is missing"
+        with open(path, newline="", encoding="utf-8") as f:
+            return list(csv.DictReader(f))
+
+    config = _fixture(os.path.join(first, "attack_config.json"))
+    u = config["watermark"]["u"]
+    for name in ("results.txt", "baseline.csv"):
+        assert os.path.isfile(os.path.join(first, name)), f"{first}: {name} is missing"
+    baseline = {row["sample_index"]: row for row in table(first, "baseline.csv")}
+    assert baseline, f"{first}: baseline.csv has no rows"
+    for name in config["attack"]["attacks"]:
+        rows = table(first, f"detail_{name}.csv")
+        live = [row for row in rows if row["skipped"] != "True"]
+        assert len(rows) == len(baseline) and live, f"{first}: detail_{name}.csv does not cover the texts"
+        for row in live:
+            bits, original = row["attacked_bits"], baseline[row["sample_index"]]["original_bits"]
+            assert set(bits) <= {"0", "1"} and len(bits) == int(row["read_length"]), (
+                f"{first}: {name}, text {row['sample_index']}: the saved bits are not the read")
+            assert Levenshtein.distance(original, bits) == int(row["bit_edit_distance"]), (
+                f"{first}: {name}, text {row['sample_index']}: the bit edit distance is not the one between the "
+                f"saved read and the saved original read")
+            assert int(row["query_length"]) == min(int(row["read_length"]), u) + int(row["padded_bits"]) or (
+                row["length_policy"].startswith("full")), f"{first}: {name}: a query length does not fit its policy"
+        # the same decoder a second time: every answer the same
+        second = table(again, f"detail_{name}.csv")
+        assert [dict(row) for row in second] == [dict(row) for row in rows], (
+            f"{name}: scoring the saved attacks again with the same decoder changed a row")
+        line = f"  {name}: {len(live)} attacked texts; scored again with the same decoder: every row equal"
+        if other:
+            third = table(other, f"detail_{name}.csv")
+            for column in ("attacked_text", "attacked_bits", "attacked_token_ids", "token_edit_distance", "bit_edit_distance"):
+                assert [row[column] for row in third] == [row[column] for row in rows], (
+                    f"{name}: scoring with another decoder changed the column {column}")
+            policy = _fixture(os.path.join(other, "attack_config.json"))["scoring"]
+            line += f"; with {policy['distance']} and policy {policy['policy_name']}: same texts and bits"
+        print(line)
+    assert table(again, "baseline.csv") == table(first, "baseline.csv"), "the baseline changed when scored again"
 
 
 def paper_codebook():
@@ -520,7 +677,8 @@ def record(*flags):
 
 if __name__ == "__main__":
     checks = {"card": card, "packages": packages, "reference": reference, "paper-row": paper_row, "search": search,
-              "order": order, "outputs": outputs, "paper-codebook": paper_codebook, "paper-texts": paper_texts,
+              "order": order, "outputs": outputs, "attacks": attacks, "paper-codebook": paper_codebook,
+              "paper-texts": paper_texts,
               "datasets": datasets, "record": record}
     if len(sys.argv) < 2 or sys.argv[1] not in checks:
         sys.exit(__doc__)

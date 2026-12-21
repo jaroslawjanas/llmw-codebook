@@ -12,18 +12,22 @@
 # What it covers
 #   - the card is visible and usable; the packages load and
 #     have the versions of docker/pip-lock.txt;
-#   - small codebooks and the prompt order equal the stored reference values;
+#   - small codebooks and the prompt order equal the stored reference values, and
+#     the generator matrices of the paper's linear codebooks have full rank;
 #   - a text of a paper run is read back to the bits stored with it (card only:
 #     the green lists drawn on a card differ from the ones drawn on the CPU);
 #   - the generation workers' results are handed on in the order of their prompts,
 #     whatever order they arrive in;
 #   - the search backends (Faiss, Numba, and Triton on the card) agree with a
-#     plain computation and with each other, and a single Hamming search runs in
-#     one Faiss thread;
+#     plain computation and with each other, also for reads longer than the
+#     codeword, and a single Hamming search runs in one Faiss thread;
 #   - main.py watermarks four prompts with a small public model and finds the
 #     payloads again, scripts/re_search.py searches the same texts with the
 #     Levenshtein distance, and a second run has a context window so small that
-#     the model's cache must be trimmed while it writes.
+#     the model's cache must be trimmed while it writes; the decoder reads the
+#     tokens that were generated, and no prompt is missing from the files;
+#   - scripts/attack_robustness.py deletes and inserts words, and its saved
+#     attacked texts score the same when they are scored a second time.
 #
 # The model (facebook/opt-125m, 250 MB) is downloaded once into cache/models. It
 # needs no access token. The runs are written to output/_check/ and replaced by
@@ -91,6 +95,19 @@ step 5 "the first two runs are complete and found every payload" \
 # has to finish and write its files.
 step 5 "the run with the small context window is complete" \
     python docker/check_env.py outputs --files-only "$out/trimmed"
+
+# The attack script attacks once and saves what the decoder reads. Scored again, the same
+# decoder must give the same answers, and another decoder must find the same texts and bits.
+step 10 "attack_robustness.py: delete and insert words, then read and score the attacked texts" \
+    python scripts/attack_robustness.py --input-dir "$out/hamming" --attack-budget 0.1 \
+        --attacks deletion insertion --output-dir "$out/attack"
+step 5 "attack_robustness.py: the saved attacks, scored again with the same decoder" \
+    python scripts/attack_robustness.py --from-attacks "$out/attack" --output-dir "$out/attack_again"
+step 10 "attack_robustness.py: the saved attacks, scored with $second_distance on the full read" \
+    python scripts/attack_robustness.py --from-attacks "$out/attack" --distance "$second_distance" \
+        --length-policy full --output-dir "$out/attack_other"
+step 5 "the attack folders are complete and agree" \
+    python docker/check_env.py attacks "$out/attack" "$out/attack_again" "$out/attack_other"
 
 echo
 if [ "${#failed[@]}" -eq 0 ]; then
