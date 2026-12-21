@@ -60,6 +60,17 @@ from src.codebooks import (
     RNGCodewordGenerator,
 )
 from src.llm_watermark import LLMWatermarkDecoder
+from scripts.utils.evaluation import (
+    acceptable,
+    calibration_mask,
+    false_positives,
+    format_rate,
+    outcome_lines,
+    outcome_record,
+    outcomes,
+    rate_record,
+    threshold_at_most,
+)
 
 
 ALL_ATTACKS = ["deletion", "insertion", "synonym", "paraphrase"]
@@ -172,6 +183,15 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--no-truncate", action="store_true",
         help="The same as --length-policy full (kept for older command lines)")
+    parser.add_argument(
+        "--negatives", type=str, default=None,
+        help="An attack folder made by this script from a bias-0 run (texts without a watermark) of the same "
+             "model, key and device, with the same budget and attacks. Its saved reads are scored with this "
+             "run's decoder and length policy; per attack, odd prompt numbers set the threshold (FPR at most "
+             "--fpr-target) and even ones measure the FPR. Without it, the outcomes are given at no threshold.",
+    )
+    parser.add_argument("--fpr-target", type=float, default=0.01,
+        help="Largest false positive rate the threshold may give (default: 0.01)")
 
     # Reproducibility
     parser.add_argument("--seed", type=int, default=42, help="Random seed (default: 42)")
@@ -1002,6 +1022,107 @@ def rescore_saved(folder: Path, attacks: list[str] | None, scorer: Scorer) -> tu
 
 
 # ---------------------------------------------------------------------------
+# Outcomes: thresholds from attacked negatives
+# ---------------------------------------------------------------------------
+
+def load_attack_negatives(folder: Path, settings: dict, scorer: Scorer,
+                          attacks: list[str]) -> tuple[pd.DataFrame, dict[str, pd.DataFrame]]:
+    """The saved reads of an attack folder made from a bias-0 run, scored with this run's decoder."""
+    config_path = folder / ATTACK_CONFIG
+    if not config_path.is_file():
+        raise FileNotFoundError(f"{folder} has no {ATTACK_CONFIG}: it is not an attack folder of this script")
+    with open(config_path, "r", encoding="utf-8") as f:
+        neg = json.load(f)
+    bias = neg["watermark"].get("bias")
+    if bias is None:
+        source_config = Path(str(neg.get("source_run", ""))) / "config.json"
+        if source_config.is_file():
+            with open(source_config, "r", encoding="utf-8") as f:
+                bias = json.load(f)["watermark"].get("bias")
+    problems = []
+    if bias is None or float(bias) != 0:
+        problems.append(f"its texts come from a run with bias {bias}, not 0")
+    if neg["model"] != settings["model"]:
+        problems.append(f"model {neg['model']}, not {settings['model']}")
+    if neg["device"] != settings["device"]:
+        problems.append(f"read on {neg['device']}, not {settings['device']}")
+    if str(neg["watermark"]["secret_key"]) != str(settings["watermark"]["secret_key"]):
+        problems.append("another secret key")
+    if float(neg["attack"]["budget"]) != float(settings["budget"]):
+        problems.append(f"budget {neg['attack']['budget']}, not {settings['budget']}")
+    missing = [a for a in attacks if a not in neg["attack"]["attacks"]]
+    if missing:
+        problems.append(f"no attack of the kind {', '.join(missing)}")
+    u, neg_u = int(settings["watermark"]["u"]), int(neg["watermark"]["u"])
+    if neg_u < u or (scorer.length_policy == "full" and neg_u != u):
+        problems.append(f"its texts have u={neg_u}; this run has u={u}"
+                        + (" and the full-read policy needs the same length" if scorer.length_policy == "full" else ""))
+    if problems:
+        raise ValueError(f"{folder} cannot serve as negatives: " + "; ".join(problems))
+    baseline, attacked = rescore_saved(folder, attacks, scorer)
+    if baseline["prompt_number"].isna().any():
+        raise ValueError(f"{folder} has texts without a prompt number (made before 2026-12): "
+                         f"they cannot be split into calibration and test halves")
+    return baseline, attacked
+
+
+def _evaluate_setting(positives: pd.DataFrame, true_column: str, negatives: pd.DataFrame | None,
+                      target: float) -> dict:
+    """Three outcomes of the non-skipped watermarked texts, at a threshold set on the negatives."""
+    live = positives[~positives["skipped"]] if "skipped" in positives.columns else positives
+    unique = acceptable(pd.to_numeric(live["distance"]), pd.to_numeric(live["runner_up_distance"]))
+    result = {"skipped": int(len(positives) - len(live))}
+    threshold = None
+    if negatives is not None:
+        neg = negatives[~negatives["skipped"]] if "skipped" in negatives.columns else negatives
+        neg_unique = acceptable(pd.to_numeric(neg["distance"]), pd.to_numeric(neg["runner_up_distance"]))
+        calibration = calibration_mask(pd.to_numeric(neg["prompt_number"]))
+        chosen = threshold_at_most(pd.to_numeric(neg["distance"])[calibration], neg_unique[calibration], target)
+        threshold = chosen.value
+        k, n = false_positives(pd.to_numeric(neg["distance"])[~calibration], neg_unique[~calibration], threshold)
+        result.update(chosen.record())
+        result["test_fpr"] = rate_record(k, n)
+        result["negatives_skipped"] = int(len(negatives) - len(neg))
+    counts = outcomes(pd.to_numeric(live[true_column]), pd.to_numeric(live["recovered_watermark"]),
+                      pd.to_numeric(live["distance"]), unique, threshold)
+    result["outcomes"] = outcome_record(counts)
+    result["_counts"] = counts
+    result["threshold"] = threshold
+    return result
+
+
+def evaluate_outcomes(baseline_df: pd.DataFrame, attack_results: dict[str, pd.DataFrame],
+                      negatives: tuple[pd.DataFrame, dict[str, pd.DataFrame]] | None, target: float) -> dict:
+    """Per setting (no attack, then each attack): threshold, FPR on the test half, three outcomes."""
+    neg_baseline, neg_attacks = negatives if negatives is not None else (None, {})
+    settings = {"No Attack": _evaluate_setting(baseline_df, "watermark", neg_baseline, target)}
+    for name, detail in attack_results.items():
+        settings[name] = _evaluate_setting(detail, "original_watermark", neg_attacks.get(name), target)
+    return settings
+
+
+def outcome_section(evaluation: dict, negatives_folder: str | None, target: float) -> list[str]:
+    """The outcome lines of results.txt."""
+    if negatives_folder:
+        lines = [f"Outcomes at FPR <= {target * 100:.2f}% (negatives: {negatives_folder}; per setting, odd prompt",
+                 "numbers set the threshold and even ones measure the FPR). A read is accepted when its nearest",
+                 "ID is unique (a tie is a rejection) and within the threshold. Shares are of the texts that",
+                 "were not skipped; intervals: 95% Wilson."]
+    else:
+        lines = ["Outcomes at no threshold (no --negatives given): a read is accepted when its nearest ID is",
+                 "unique (a tie is a rejection). Shares are of the texts that were not skipped; intervals: 95% Wilson."]
+    for name, entry in evaluation.items():
+        lines.append(f"  {name}: skipped {entry['skipped']}"
+                     + ("" if entry["threshold"] is None and not negatives_folder else
+                        f" | threshold {'no limit' if entry['threshold'] is None else entry['threshold']}"))
+        if "test_fpr" in entry:
+            lines.append(f"    calibration FPR: {format_rate(entry['calibration_fpr']['k'], entry['calibration_fpr']['n'])}")
+            lines.append(f"    test FPR:        {format_rate(entry['test_fpr']['k'], entry['test_fpr']['n'])}")
+        lines += outcome_lines(entry["_counts"], indent="    ")
+    return lines
+
+
+# ---------------------------------------------------------------------------
 # Output
 # ---------------------------------------------------------------------------
 
@@ -1059,6 +1180,7 @@ def write_results_txt(
     baseline: dict,
     attack_results: dict[str, pd.DataFrame],
     output_dir: str,
+    outcome_lines_: list[str] | None = None,
 ) -> None:
     """Write summary results text file."""
     wm = settings["watermark"]
@@ -1143,6 +1265,8 @@ def write_results_txt(
                 f"not searched: {int(non_skipped['decoder_note'].astype(str).str.endswith('not searched').sum())}"
             )
 
+    if outcome_lines_:
+        lines.extend(["", *outcome_lines_])
     lines.append("")
 
     txt_path = os.path.join(output_dir, "results.txt")
@@ -1288,6 +1412,7 @@ def _attack_run(args: argparse.Namespace) -> tuple[dict, Scorer, pd.DataFrame, d
             "green_fraction": wm.get("green_fraction", 0.5),
             "codeword_generation": wm.get("codeword_generation", "rng"),
             "bch_m": wm.get("bch_m", None),
+            "bias": wm.get("bias"),
         },
         "budget": args.attack_budget,
         "seed": args.seed,
@@ -1455,7 +1580,17 @@ def main():
 
     write_detail_csvs(baseline_df, attack_results, run_save_dir)
     write_attack_config(settings, scorer, list(attack_results), run_save_dir)
-    write_results_txt(settings, scorer, baseline, attack_results, run_save_dir)
+    negatives = None
+    if args.negatives:
+        negatives = load_attack_negatives(Path(args.negatives), settings, scorer, list(attack_results))
+    evaluation = evaluate_outcomes(baseline_df, attack_results, negatives, args.fpr_target)
+    write_results_txt(settings, scorer, baseline, attack_results, run_save_dir,
+                      outcome_section(evaluation, args.negatives, args.fpr_target))
+    with open(os.path.join(run_save_dir, "results.json"), "w", encoding="utf-8") as f:
+        json.dump({"negatives": args.negatives, "target_fpr": args.fpr_target if args.negatives else None,
+                   "length_policy": scorer.policy_name(), "distance": scorer.distance,
+                   "settings": {name: {k: v for k, v in entry.items() if k != "_counts"}
+                                for name, entry in evaluation.items()}}, f, indent=2)
     # the chart takes the budget from the arguments and the sizes from a run's config
     args.attack_budget = settings["budget"]
     create_bar_chart(baseline, attack_results, args, {"watermark": wm, "model": {"name": settings["model"]}}, run_save_dir)
