@@ -117,7 +117,7 @@ def load_positive_data(args: argparse.Namespace) -> dict[str, dict]:
     Runs with bias 0 carry no watermark and are left out here (they are negatives). Returns
     model -> {"table", "runs", "short", "datasets", "decodings", "device", "keys"}.
     """
-    exps = discover_experiments(args.output_root)
+    exps = discover_experiments(args.output_root, args.runs)
     if exps.empty:
         return {}
 
@@ -135,6 +135,13 @@ def load_positive_data(args: argparse.Namespace) -> dict[str, dict]:
     for _, run in other_key.iterrows():
         print(f"Warning: left out {Path(run['path']).name}: secret key differs from --secret-key")
     filtered = filtered[filtered["secret_key"] == str(args.secret_key)]
+    if args.runs and len(filtered) < len(args.runs):
+        used = {Path(p).resolve() for p in filtered["path"]}
+        for run in args.runs:
+            if Path(run).resolve() not in used:
+                print(f"ERROR: --runs: {run} is not a watermarked run with n={args.n}, u={args.u}, "
+                      f"distance={args.distance}, codebook={args.codebook_generation} and this secret key")
+        sys.exit(1)
 
     if args.include_models:
         def matches_any(model: str) -> bool:
@@ -427,6 +434,8 @@ def main():
     parser.add_argument("--secret-key", type=str, default="25111915", help="Codebook secret key (default: 25111915)")
     parser.add_argument("--bch-m", type=int, default=None, help="BCH field degree m (n0=2^m-1). If None, auto-select optimal")
     parser.add_argument("--output-root", type=str, default="output", help="Root directory with experiment outputs (default: output)")
+    parser.add_argument("--runs", type=str, nargs="+", default=None,
+                        help="Evaluate exactly these run folders, instead of every matching one under --output-root")
     parser.add_argument("--save-dir", type=str, default="output", help="Directory to save analysis outputs (default: output)")
     parser.add_argument("--output-dir", type=str, default=None, help="Write the results to exactly this folder (default: a new timestamped folder under --save-dir)")
     parser.add_argument("--include-models", type=str, nargs="+", default=None, help="Substring filter for model names")
