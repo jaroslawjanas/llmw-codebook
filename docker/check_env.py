@@ -330,6 +330,28 @@ def outputs(*folders):
         config = _fixture(os.path.join(folder, "config.json"))
         matched = sum(row.get("successful_watermark") == "True" for row in rows)
         print(f"  {folder}: {len(rows)} texts, {matched} recovered, BCH code {config['bch']}")
+        # The decoder must read the tokens that were generated, and a text that ended
+        # before u tokens must be kept in its own file.
+        if config["watermark"].get("ti_check") == "token_ids":
+            import ast
+            changed = sum(ast.literal_eval(row["generated_token_ids"]) != ast.literal_eval(row["decoded_token_ids"])
+                          for row in rows)
+            with open(os.path.join(folder, "results.txt"), encoding="utf-8") as f:
+                summary = f.read()
+            unresolved = int(summary.split("could not resolve:")[1].split()[0])
+            assert changed <= unresolved, (
+                f"{folder}: {changed} text(s) read back as other tokens than were generated, but only "
+                f"{unresolved} were reported as unresolved by the TI correction")
+            short_path = os.path.join(folder, "short_generations.csv")
+            assert os.path.isfile(short_path), f"{folder}: short_generations.csv is missing"
+            with open(short_path, newline="", encoding="utf-8") as f:
+                short = list(csv.DictReader(f))
+            assert all(len(row["decoded_codeword"]) == int(row["tokens_generated"]) < config["watermark"]["u"]
+                       for row in short), f"{folder}: a row of short_generations.csv is not a short text"
+            numbers = {int(row["prompt_number"]) for row in rows} | {int(row["prompt_number"]) for row in short}
+            assert len(numbers) == len(rows) + len(short), f"{folder}: a prompt is both scored and short"
+            print(f"    tokens read back as generated in {len(rows) - changed} of {len(rows)} texts "
+                  f"({unresolved} unresolved); {len(short)} short text(s) kept in short_generations.csv")
         # a text that ended before u tokens is left out of the file, so fewer rows than prompts is normal
         assert files_only or matched == len(rows), (
             f"{folder}: the payload of {len(rows) - matched} text(s) was not recovered")
