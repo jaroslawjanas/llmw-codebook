@@ -19,10 +19,17 @@
 #     whatever order they arrive in;
 #   - that text is read back to its stored bits (card only: the green lists drawn
 #     on a card differ from the ones drawn on the CPU);
+#   - the evaluation rules: 95% Wilson intervals, the threshold whose false-positive
+#     rate is at most the target, and the three outcomes of a text, in which a
+#     failed BCH decode is a rejection;
 #   - main.py watermarks four prompts with a small public model and recovers the
 #     payloads, a second run has a context window so small that the model's
-#     cache must be trimmed while it writes, and scripts/auroc_bch.py analyses
-#     the first run.
+#     cache must be trimmed while it writes, and a third writes texts without a
+#     watermark (bias 0) for the same prompts and a few more, 200 tokens long;
+#   - the analysis scripts read those runs, with the texts without a watermark and
+#     random words as negatives: scripts/auroc_bch.py the first run,
+#     scripts/matchrate_at_fpr.py and scripts/attack_robustness.py both watermarked
+#     runs (the reads of 200 bits cut to 127), and their numbers add up.
 #
 # The model (facebook/opt-125m, 250 MB) and the default prompt dataset are
 # downloaded once into cache/. Neither needs an access token. The runs are written
@@ -61,6 +68,7 @@ fi
 step 5 "the packages" python docker/check_env.py packages
 step 15 "BCH codewords and decoding give the stored values" python docker/check_env.py reference
 step 2 "results are handed on in the order of the prompts" python docker/check_env.py order
+step 5 "the evaluation rules: intervals, thresholds, outcomes" python docker/check_env.py evaluation
 if [ "$device" = cuda ]; then
     step 5 "a text of a paper run reads back to its stored bits" python docker/check_env.py paper-row
 fi
@@ -77,9 +85,26 @@ step 20 "main.py with a context window of 40 tokens (the model's cache is trimme
     python main.py "${model[@]}" "${cuda[@]}" --context-window 40 --output-dir "$out/trimmed"
 step 5 "the first run is complete and recovered every payload" \
     python docker/check_env.py outputs "$out/bch"
-step 10 "auroc_bch.py: an analysis script reads that run, with two worker processes" \
-    python scripts/auroc_bch.py --input-dir "$out/bch" --z 1000 --workers 2 --output-dir "$out/auroc"
-step 1 "the analysis wrote its curve" test -s "$out/auroc/roc_curve.csv"
+# Negatives: the same prompts and four more, without a watermark, 200 tokens each. The
+# scripts cut each read to its first 127 bits; eight prompts leave texts in both halves
+# (odd prompts calibrate, even ones test) even when a text ends early.
+step 20 "main.py without a watermark (bias 0): negatives for the analyses" \
+    python main.py --model facebook/opt-125m --n 16 --u 200 --n-prompts 8 --bias 0 "${cuda[@]}" --output-dir "$out/bias0"
+step 5 "the run without a watermark is complete" \
+    python docker/check_env.py outputs --files-only "$out/bias0"
+step 10 "auroc_bch.py: an analysis script reads the first run, with two worker processes" \
+    python scripts/auroc_bch.py --input-dir "$out/bch" --negatives both --z 1000 --workers 2 --output-dir "$out/auroc"
+step 2 "the AUROC analysis wrote a curve per source of negatives" \
+    python docker/check_env.py auroc "$out/auroc"
+step 10 "matchrate_at_fpr.py: the watermarked runs against both sources of negatives" \
+    python scripts/matchrate_at_fpr.py --n 16 --u 127 --negatives both --z 1000 --workers 2 \
+        --output-root "$out" --output-dir "$out/matchrate"
+step 2 "the match-rate analysis adds up" python docker/check_env.py matchrate "$out/matchrate"
+step 10 "attack_robustness.py: two budgets, thresholds set on attacked negatives" \
+    python scripts/attack_robustness.py --n 16 --u 127 --attack-budget 2 --negatives both --z 1000 --workers 2 \
+        --calibrate-on-attacked --output-root "$out" --output-dir "$out/attack"
+step 2 "the attack analysis adds up and its budget 0 equals the match-rate analysis" \
+    python docker/check_env.py attack "$out/attack" "$out/matchrate"
 # With so small a window the text is poor and a payload may be lost; that run only
 # has to finish and write its files.
 step 5 "the run with the small context window is complete" \
