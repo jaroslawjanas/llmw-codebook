@@ -204,7 +204,8 @@ def benchmark_bch_decode(
 
     for cw in codewords:
         _msg, bit_errors = codec.decode(cw)
-        if bit_errors >= codec.native_codeword_length:
+        # a failed decode reports more than t corrected bits (galois raises nothing)
+        if bit_errors > codec.error_correction_capability:
             decode_failures += 1
         else:
             successful += 1

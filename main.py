@@ -453,8 +453,10 @@ def main():
         bch_decode_times.append(decode_time)
 
         # Determine decode success
-        # BCH decode fails if bit_errors > t (indicated by bit_errors == n0)
-        decode_failed = (bit_errors >= bch_codec.native_codeword_length)
+        # The decode failed when it corrected more than t bits. galois does not signal a word
+        # it cannot correct: it hands back the first bits uncorrected, and bit_errors is then the
+        # distance to their re-encoding, above t (never n0, which the test here used to look for)
+        decode_failed = (bit_errors > bch_codec.error_correction_capability)
         successful_watermark = not decode_failed and (recovered_watermark == watermark_int)
 
         if decode_failed:
