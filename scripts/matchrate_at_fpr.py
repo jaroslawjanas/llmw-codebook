@@ -100,6 +100,9 @@ def _read_scored(run_dir: Path) -> pd.DataFrame:
     out = pd.DataFrame({
         "run": run_dir.name,
         "prompt_number": table["prompt_number"] if "prompt_number" in table.columns else np.arange(1, len(table) + 1),
+        # the prompt itself identifies it across runs; older runs only have their own numbering
+        "prompt_key": (table["prompt_text"].astype(str) if "prompt_text" in table.columns
+                       else run_dir.name + ":" + pd.Series(np.arange(1, len(table) + 1)).astype(str)),
         "watermark": table["watermark"].astype(np.int64),
         "found": table[found].astype(np.int64),
         "distance": table[distance].astype(np.int64),
@@ -182,7 +185,7 @@ def evaluate_model(info: dict, thresholds: dict, negatives: dict) -> dict:
     result = {
         "texts": int(len(table)),
         "short_texts": info["short"],
-        "prompts": int(table[["run", "prompt_number"]].drop_duplicates().shape[0]),
+        "prompts": int(table["prompt_key"].nunique()),
         "runs": info["runs"],
         "keys": info["keys"],
         "runner_up_saved": bool(table["runner_up_distance"].notna().all()),
@@ -234,6 +237,10 @@ def write_results(models: dict[str, dict], headline: str, random_info: dict | No
         short = "unknown (a run has no short_generations.csv)" if res["short_texts"] is None else res["short_texts"]
         lines.append(f"  texts scored: {res['texts']} | shorter than u, not scored: {short} | "
                      f"prompts: {res['prompts']} | keys: {len(res['keys'])} | runs: {len(res['runs'])}")
+        if res["prompts"] < res["texts"]:
+            lines.append(f"  NOTE: {res['texts']} texts come from {res['prompts']} distinct prompts (runs over the same"
+                         f" prompts are pooled); the Wilson intervals assume independent texts and are then too"
+                         f" narrow: a bootstrap by prompt is needed")
         if not res["runner_up_saved"]:
             lines.append("  NOTE: some runs have no runner_up_distance (made before 2026-12): ties among their"
                          " texts cannot be seen; run re_search.py on them to add it")
