@@ -186,7 +186,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--negatives", type=str, default=None,
         help="An attack folder made by this script from a bias-0 run (texts without a watermark) of the same "
-             "model, key and device, with the same budget and attacks. Its saved reads are scored with this "
+             "model, key, device and u, with the same budget and attacks. Its saved reads are scored with this "
              "run's decoder and length policy; per attack, odd prompt numbers set the threshold (FPR at most "
              "--fpr-target) and even ones measure the FPR. Without it, the outcomes are given at no threshold.",
     )
@@ -1054,9 +1054,11 @@ def load_attack_negatives(folder: Path, settings: dict, scorer: Scorer,
     if missing:
         problems.append(f"no attack of the kind {', '.join(missing)}")
     u, neg_u = int(settings["watermark"]["u"]), int(neg["watermark"]["u"])
-    if neg_u < u or (scorer.length_policy == "full" and neg_u != u):
-        problems.append(f"its texts have u={neg_u}; this run has u={u}"
-                        + (" and the full-read policy needs the same length" if scorer.length_policy == "full" else ""))
+    if neg_u != u:
+        # Unlike unattacked reads, an attacked read of a longer text cannot be cut to stand for a
+        # shorter one: after a deletion a 200-token text still gives u real bits where a u-token
+        # text gives fewer, so the two lengths would be calibrated on different reads.
+        problems.append(f"its texts have u={neg_u}; this run has u={u}, and attacked texts must have the same length")
     if problems:
         raise ValueError(f"{folder} cannot serve as negatives: " + "; ".join(problems))
     baseline, attacked = rescore_saved(folder, attacks, scorer)

@@ -391,7 +391,7 @@ python scripts/attack_robustness.py --from-attacks output/word_attack_n20_u200_b
   --negatives output/attack_negatives
 ```
 
-With `--negatives`, `results.txt` and `results.json` add, for no attack and for each attack, a threshold set on the attacked negatives (odd prompt numbers), the FPR on the rest, and the three outcomes. The negatives' saved reads are scored with the decoder and length policy of the run they are compared with.
+With `--negatives`, `results.txt` and `results.json` add, for no attack and for each attack, a threshold set on the attacked negatives (odd prompt numbers), the FPR on the rest, and the three outcomes. The negatives' saved reads are scored with the decoder and length policy of the run they are compared with. Here the bias-0 run must have the same `u` as the watermarked run: an attacked read of a longer text does not stand for a shorter one, because after a deletion it still gives `u` real bits.
 
 **Extraction time.** Repeat both with `--u 200`:
 

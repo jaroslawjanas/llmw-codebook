@@ -174,6 +174,15 @@ def load_positive_data(args: argparse.Namespace) -> dict[str, dict]:
     return models
 
 
+def discover_runs_datasets(run_dirs: list[Path]) -> set[str]:
+    """The dataset names of the given run folders, from their config.json."""
+    names = set()
+    for run_dir in run_dirs:
+        with open(Path(run_dir) / "config.json", "r", encoding="utf-8") as f:
+            names.add(json.load(f)["dataset"]["name"])
+    return names
+
+
 # ---------------------------------------------------------------------------
 # Per-model evaluation
 # ---------------------------------------------------------------------------
@@ -472,6 +481,11 @@ def main():
                 missing.append((model, reasons))
                 continue
             print(f"{model}: generated negatives from {len(runs)} bias-0 run(s)")
+            covered = {str(r) for r in discover_runs_datasets(runs)}
+            uncovered = sorted(set(info["datasets"]) - covered)
+            if uncovered:
+                print(f"Warning: {model}: no bias-0 run for the dataset(s) {', '.join(uncovered)}; the threshold "
+                      f"comes from the other datasets' texts only")
             generated[model] = generated_negatives(runs, args.u, codebook, codebooks)
         if missing:
             for model, reasons in missing:

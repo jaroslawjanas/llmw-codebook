@@ -782,9 +782,20 @@ def unwatermarked(long_dir, short_dir):
     for number, (tokens, bits) in shorter.items():
         assert tokens == longer[number][0][: len(tokens)], f"prompt {number}: the texts differ although no watermark was added"
         assert bits == longer[number][1][: len(bits)], f"prompt {number}: the first {len(bits)} bits of the reads differ"
+    # what the evaluation scripts take from the longer run for this u equals the shorter run's negatives
+    from pathlib import Path
+    from scripts.utils.negative_generation import generated_negatives
+    from src.codebooks import CodebookBase, CodebookHamming
+    base = CodebookBase(n=short_cfg["watermark"]["n"], u=u, secret_key=short_cfg["watermark"]["secret_key"],
+                        generator_cls=_generator("linear"), generator_kwargs={})
+    columns = ["prompt_number", "recovered_watermark", "distance", "runner_up_distance"]
+    cut, _ = generated_negatives([Path(long_dir)], u, CodebookHamming(base))
+    own, _ = generated_negatives([Path(short_dir)], u, CodebookHamming(base))
+    assert cut[columns].reset_index(drop=True).equals(own[columns].reset_index(drop=True)), (
+        "the longer run's negatives, cut to the shorter u, differ from the shorter run's")
     print(f"  {len(shorter)} texts: with no watermark, a run with n={short_cfg['watermark']['n']}, u={u} writes the "
           f"start of the texts of a run with n={long_cfg['watermark']['n']}, u={long_cfg['watermark']['u']}, "
-          f"and reads the same first bits")
+          f"and reads the same first bits; as negatives cut to u={u}, the two runs give the same rows")
 
 
 def matchrate(folder):
