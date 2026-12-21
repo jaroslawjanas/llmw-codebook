@@ -332,6 +332,7 @@ A text generated without a watermark depends only on the model, the prompts and 
 
 - The attack needs `--api-base-url`, `--paraphrase-model` and a key (`--api-key` or the `OPENROUTER_API_KEY` environment variable). To run without paraphrasing, pass `--attacks deletion insertion synonym`.
 - The judge takes its key from `--api-key`, `OPENROUTER_API_KEY` or `OPENAI_API_KEY`, and uses the OpenAI endpoint unless `--api-base-url` is given.
+- On OpenRouter many companies host the same model, at different precisions, and by default each request goes to any of them. `--provider` (judge) and `--paraphrase-provider` (attack) name the one host that answers, such as `siliconflow/fp8`; a request it does not answer fails. `--thinking` and `--paraphrase-thinking` set how much a thinking model thinks first. Both are recorded with the results. Even so, a service can answer the same request differently on another day.
 - In Docker, put the keys into `.env` (see [Running in Docker](#running-in-docker)); the variables are then set inside every container.
 - Failed or unreadable judge answers are counted on their own and left out of the win and tie rates, which are taken over the answered pairs. Skipped paraphrase calls count as misses in the attack table and are left out of the outcome shares. Check the `Errors` and `failed` lines and the `Skipped` column in the respective `results.txt`. When more than `--max-failure-rate` of the calls fail (default 0.05), both scripts still write their files and then end with an error (exit code 3).
 - The judge and the paraphrasing service are outside this repository, so two runs of these two steps do not give the same texts.
@@ -421,7 +422,7 @@ python scripts/combine_auroc.py \
 
 The BCH curve comes from `scripts/auroc_bch.py` on the `bch` branch; add `--input-dir "output/auroc_bch_*" --label BCH` to include it.
 
-**Attack robustness.** `n = 20`, `u = 200`, Llama 2 7B on OpenGen, 10% budget. `<run>` must be the original `main.py` run, not a `re_search.py` copy, because the attacks need the generated text; `--distance` selects the metric used after the attack. The paper's paraphraser is GPT-oss-120B, and the API key is read from `--api-key` or `OPENROUTER_API_KEY`.
+**Attack robustness.** `n = 20`, `u = 200`, Llama 2 7B on OpenGen, 10% budget. `<run>` must be the original `main.py` run, not a `re_search.py` copy, because the attacks need the generated text; `--distance` selects the metric used after the attack. The experiment scripts use GLM 5.3 Flash as the paraphraser (GPT-oss-120B in earlier versions of the paper), and the API key is read from `--api-key` or `OPENROUTER_API_KEY`.
 
 ```bash
 python scripts/attack_robustness.py --input-dir output/<run> --attack-budget 0.1 \
@@ -477,7 +478,7 @@ python scripts/benchmark_tokenizer.py --model meta-llama/Llama-2-7b-hf --n-promp
 
 **Text quality.** Each comparison needs a non-watermarked baseline and a watermarked run that share the model, `--dataset`, `--seed`, `--n-prompts`, `--n` and `--u`. For a matched comparison the baseline differs only by `--bias 0`. The paper's judge study gave the baseline `--temperature 0.6 --top-p 0.9` and the watermarked run greedy decoding; `perplexity.py` and `diversity.py` now list each source run's settings in `results.txt` and `sources.json`, and warn when two runs differ in more than the watermark.
 
-- Judge: Mistral 7B Instruct on SAR Prompts at `u = 127` and `u = 200`, judged by Gemma 4 31B IT.
+- Judge: Mistral 7B Instruct on SAR Prompts at `u = 127` and `u = 200`, judged by GLM 5.3 Flash (Gemma 4 31B IT in earlier versions of the paper).
 - Perplexity: Llama 2 7B on OpenGen at `u = 200`, evaluated with Gemma 4 31B.
 - Diversity: both of the above at `u = 200`.
 

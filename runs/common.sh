@@ -89,13 +89,14 @@ matched_run() {                  # matched_run MODEL DATASET BITS TOKENS BIAS PR
 }
 
 # the attacked texts of a watermarked run and, attacked the same way, of the texts without a watermark;
-# settings of watermarked_run and BITS, TOKENS, ATTACKS, ATTACK_BUDGET, DISTANCE, PARAPHRASE_MODEL, API_URL
+# settings of watermarked_run and BITS, TOKENS, ATTACKS, ATTACK_BUDGET, DISTANCE, PARAPHRASE_MODEL, _HOST, _THINKING, API_URL
 attacked_texts() {
     # shellcheck disable=SC2206
     local attacks=(--attack-budget "$ATTACK_BUDGET" --attacks $ATTACKS)
     if [[ " $ATTACKS " = *" paraphrase "* ]]; then      # an outside service, called once per text
         need_key "the paraphrase attack" "take paraphrase out of ATTACKS"
-        attacks+=(--api-base-url "$API_URL" --paraphrase-model "$PARAPHRASE_MODEL" --paraphrase-workers 16)
+        attacks+=(--api-base-url "$API_URL" --paraphrase-model "$PARAPHRASE_MODEL"
+                  --paraphrase-provider "$PARAPHRASE_HOST" --paraphrase-thinking "$PARAPHRASE_THINKING" --paraphrase-workers 16)
     fi
     watermarked_run "$BITS" "$TOKENS"
     unwatermarked_run "$TOKENS"
