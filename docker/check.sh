@@ -170,16 +170,23 @@ step 15 "choose_indel_cost.py: lambda from the unedited and the attacked texts" 
 step 5 "the choice of lambda agrees with itself" \
     python docker/check_env.py choose "$out/choose"
 
-# The experiment templates at full size would take days; here each only prints its commands.
-print_templates() {
-    local t
-    for t in runs/*.template.sh; do
-        OPENROUTER_API_KEY=unused DRY_RUN=1 bash "$t" > /dev/null || { echo "$t"; return 1; }
-    done
-    echo "  $(ls runs/*.template.sh | wc -l) templates"
+# The experiments of runs/ (the scripts that source common.sh, without your own my-*.sh) would take
+# days at full size; here each only prints its commands. Experiments share runs, so a folder must
+# have the same command everywhere, and a run of main.py must have one folder.
+print_experiments() {
+    local names commands clash
+    names="$(grep -lE '^source .*common\.sh' runs/*.sh | grep -v '/my-')"
+    commands="$(for e in $names; do OPENROUTER_API_KEY=unused DRY_RUN=1 bash "$e" || echo "FAILED $e"; done)"
+    if grep '^FAILED' <<< "$commands"; then return 1; fi
+    commands="$(grep -E -- ' --output(-dir)? [^ ]+$' <<< "$commands" | sort -u)"
+    clash="$(sed -E 's/.* --output(-dir)? //' <<< "$commands" | sort | uniq -d)"
+    if [ -n "$clash" ]; then echo "made by two different commands: $clash"; return 1; fi
+    clash="$(grep '^python main.py' <<< "$commands" | sed 's/ --output-dir .*//' | sort | uniq -d)"
+    if [ -n "$clash" ]; then echo "the same run in two folders: $clash"; return 1; fi
+    echo "  $(wc -w <<< "$names") experiments, $(wc -l <<< "$commands") steps"
 }
-export -f print_templates
-step 2 "the experiment templates print their commands" bash -c print_templates
+export -f print_experiments
+step 2 "the experiments print their commands and agree on the runs they share" bash -c print_experiments
 
 echo
 if [ "${#failed[@]}" -eq 0 ]; then
