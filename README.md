@@ -40,7 +40,7 @@ Prefer a native length. With a 24-bit payload, `--u 127` corrects 21 errors, whe
 
 ## Setup
 
-Use a separate folder for this branch. `output/` and `cache/` are not tracked, so switching branches inside one folder would mix the runs of both variants, and the scripts here pool every run under `output/` that has the same `n` and `u`.
+Use a separate folder for this branch. `output/` and `cache/` are not tracked, so switching branches inside one folder would mix the runs of both variants, and the scripts here pool every watermarked run under `output/` that has the same `n` and `u`, and take the runs without a watermark there as negatives.
 
 ```bash
 git worktree add ../llmw-bch bch      # from an existing clone
@@ -61,7 +61,7 @@ bash docker/run.sh --gpu 0,1 --name demo -- python main.py --model facebook/opt-
 
 A machine can name its cache folder once in `docker/local.conf` (copy `docker/local.conf.template`); for one model cache shared with `master`, name the same folder in both. Containers of this branch are named `codebook-bch-<name>`, and the defaults of `--cache` and `--output` come from `LLMWC_BCH_CACHE` and `LLMWC_BCH_OUTPUT`, so the two branches never write to the same results folder by accident. `runs/` is the place for experiment templates, as on `master`; none is included yet.
 
-`docker/check.sh` also tests that the environment still gives the paper's values: BCH codewords equal stored ones, and a stored text of a paper run is read back and decoded to the payload stored with it. The paper's results for this variant were made with `transformers` 4.51.3 and PyTorch 2.5.1; the check confirms that the current versions read those runs back unchanged.
+`docker/check.sh` also tests that the environment still gives the paper's values: BCH codewords equal stored ones, and a stored text of a paper run is read back and decoded to the payload stored with it. It checks the evaluation rules (intervals, thresholds, outcomes) and runs the analysis scripts on small runs with and without a watermark. The paper's results for this variant were made with `transformers` 4.51.3 and PyTorch 2.5.1; the check confirms that the current versions read those runs back unchanged.
 
 **conda.** `conda env create -f environment.yml`, then `conda activate llmw-codebook`, as on `master`.
 
@@ -102,7 +102,7 @@ Each run writes `output/<model>_<dataset>_n<n>_u<u>_<timestamp>/` with `config.j
 - `short_generations.csv` holds the texts that ended before `u` tokens, which are not scored: the prompt, the payload, the number of tokens generated, the tokens, and the bits the decoder reads from them. It is written even when it is empty.
 - During generation, a sampled token is kept only if the generated tokens come back as the same token IDs after a round trip through text (the TI correction, as on `master`; `config.json` names the check in `ti_check`). `results.txt` reports the texts in which no such token was found, and the texts whose tokens read back differently from the generated ones.
 
-`bit_errors` counts the positions where the bits read from the text differ from the codeword of the recovered payload. If at most `t` bits are wrong, the payload is recovered and `bit_errors` is the number of wrong bits. Beyond `t`, the decoder typically returns a different payload with a much larger `bit_errors`, so a threshold on `bit_errors` separates watermarked from non-watermarked text.
+`bit_errors` counts the positions where the bits read from the text differ from the codeword of the recovered payload. If at most `t` bits are wrong, the payload is recovered and `bit_errors` is the number of wrong bits. Beyond `t` the decode fails: the decoder returns the first `n` bits as they were read and a `bit_errors` above `t`. The analysis scripts count a decode as successful only when `bit_errors` is at most `t`, and never accept a failed one; `successful_watermark` in `generations.csv` compares the payloads only, so it can be true for a failed decode whose first `n` bits were read right.
 
 ## Using the codec directly
 
@@ -120,19 +120,34 @@ print(payload, bit_errors)                    # 1234567 3
 
 | Script | Purpose |
 |---|---|
-| `matchrate_at_fpr.py` | Match rate at a target false-positive rate. Decodes `--z` random bit sequences to set a `bit_errors` threshold, then scores every run in `output/` (or in the folder given with `--output-root`) with the given `n` and `u`, grouped by model. |
-| `auroc_bch.py` | ROC curve and AUROC for one run: `bit_errors` of successfully recovered texts against random bit sequences. |
+| `matchrate_at_fpr.py` | The three outcomes of the watermarked texts (correct payload accepted, wrong payload accepted, rejected) at a `bit_errors` threshold whose false-positive rate is at most `--fpr-target`. Scores every watermarked run in `output/` (or in the folder given with `--output-root`) with the given `n` and `u`, model by model, and writes `results.txt`, `results.json`, `table.png` and `histogram.png`. |
+| `auroc_bch.py` | ROC curve and AUROC of one run against each source of negatives. |
 | `benchmark_bch_decode.py` | Encoding and decoding time per payload. |
-| `attack_robustness.py` | Match rate under bit-level substitution, insertion and deletion applied to the bits read from the text, for every budget from 0 to the maximum. Unlike on `master`, the attacks do not edit the text. |
+| `attack_robustness.py` | The three outcomes under bit-level substitution, insertion and deletion applied to the bits read from the text, for every budget from 0 to the maximum. Unlike on `master`, the attacks do not edit the text. |
 
 ```bash
-python scripts/matchrate_at_fpr.py --n 24 --u 127 --z 10000
-python scripts/auroc_bch.py --input-dir output/<run> --z 50000
+python main.py --model <model> --n 24 --u 200 --bias 0 --n-prompts 1000 --output-dir output/<negatives>/<run>
+python scripts/matchrate_at_fpr.py --n 24 --u 127 --negatives both --negatives-root output/<negatives> --z 10000
+python scripts/auroc_bch.py --input-dir output/<run> --negatives-root output/<negatives> --z 50000
 python scripts/benchmark_bch_decode.py --n 24 --u 127 --z 10000
-python scripts/attack_robustness.py --n 24 --u 127 --attack-budget 0.1
+python scripts/attack_robustness.py --n 24 --u 127 --attack-budget 0.1 --negatives-root output/<negatives>
 ```
 
-`<run>` is a run directory created by `main.py`. Each script writes its results to a new directory under `output/`, or to the folder given with `--output-dir`. `matchrate_at_fpr.py` and `attack_robustness.py` pool every run they find with the given `n` and `u`: by default in `output/`, with `--output-root <folder>` in that folder, so an experiment can keep its runs apart. The random negatives depend on `--seed` and `--z` only, not on the number of workers. The first, second and fourth use all CPU cores by default (`--workers`), and each worker takes a few seconds to build its decoder.
+`<run>` is a run directory created by `main.py`. Each script writes its results to a new directory under `output/`, or to the folder given with `--output-dir`. `matchrate_at_fpr.py` and `attack_robustness.py` pool every watermarked run they find with the given `n` and `u`: by default in `output/`, with `--output-root <folder>` in that folder, so an experiment can keep its runs apart. The first, second and fourth use all CPU cores by default (`--workers`), and each worker takes a few seconds to build its decoder.
+
+**Negatives.** `--negatives` names what the threshold is set on and the false-positive rate is measured on:
+
+- `generated`: texts of the same model written without a watermark, the runs made with `main.py --bias 0`. The scripts look for them under `--negatives-root` (by default the folder of `--output-root`; for `auroc_bch.py`, the folder that holds `--input-dir`) by model name. The bits read from a text depend on the model and its tokenizer, so each model gets its own threshold. A run without a watermark must share the secret key, device and green fraction of the watermarked runs, and have a `u` at least as large: each read is cut to its first `u` bits, which are what a text of `u` tokens gives, and a text that ended between the two lengths counts when `u` bits were read from it. Every read is decoded with the code of the watermarked runs.
+- `random`: `--z` words of `u` random bits, the same for every model. They depend on `--seed` and `--z` only, not on the number of workers.
+- `both` (the default): both, side by side, so that the two can be compared; the headline numbers use the generated ones.
+
+A script stops with a message if a model has no run without a watermark and `generated` or `both` was asked for. Non-watermarked texts generated by a model can be far from random: a text that repeats itself gives a read of few distinct bits, which a BCH code may decode.
+
+**Rules.** A text is scored when `u` bits were read from it; shorter texts (`short_generations.csv`) are reported as a count beside the shares. A text is accepted when its decode succeeds and `bit_errors` is at most the threshold, and a negative accepted with any payload is a false positive. The negatives are split by prompt number: odd numbers set the threshold, even numbers measure its false-positive rate (random words: odd and even positions). The threshold is the largest whose false-positive rate on the calibration half is at most the target, never above it; when even accepting every successful decode stays within the target, there is no limit. Every rate is printed with its counts and a 95% Wilson interval, for example `195 / 200 = 97.50% [94.28%, 98.93%]`. The rules are in `scripts/utils/evaluation.py`, which `master` shares.
+
+`auroc_bch.py` scores a text by its `bit_errors` when it is decoded to its own payload (a negative: to any payload); a failed decode has no score, which makes it a missed positive and a rejected negative at every threshold. AUROC uses all negatives of a source; the operating point it reports beside it is set and measured as above. `roc_curve.csv` holds one curve per source of negatives.
+
+`attack_robustness.py` attacks every scored text, not only the ones recovered before the attack. With `--calibrate-on-attacked` it attacks the negatives the same way and sets a threshold for each attack and budget on the attacked calibration half; by default one threshold per model is set on the negatives as they were read.
 
 ## Limitations
 
