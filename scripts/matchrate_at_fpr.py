@@ -1,42 +1,62 @@
 """
 Match Rate @ FPR Analysis Script.
 
-Calculates match rate at a fixed False Positive Rate (default 1%)
-for all models with matching (n, u) parameters.
+Scores every watermarked run with the given n and u, model by model, at a threshold
+on bit_errors whose false positive rate (FPR) is at most the target.
 
-Algorithm:
-1. Generate z random binary sequences of length u
-2. BCH decode each to get bit_errors (distance to nearest valid codeword)
-3. Find threshold where approximately fpr_target% of random sequences are "false positives"
-4. For each model, calculate match_rate = (samples with bit_errors <= threshold) / total
+1. Positives: the runs with a watermark (bias other than 0). A text is scored when u
+   bits were read from it; shorter texts are counted apart.
+2. Negatives (--negatives): texts of the same model generated without a watermark
+   (main.py --bias 0, found under --negatives-root), --z random words, or both. Each is
+   BCH-decoded with the code of the positives; a negative is a false positive when the
+   decoder assigns it any payload at the threshold.
+3. The negatives are split: odd prompt numbers (random words: odd positions) set the
+   threshold, even ones test it. The threshold is the largest one whose FPR on the
+   calibration half is at most the target; the FPR is reported on the test halves.
+4. Each scored text ends in one of three outcomes: its own payload accepted (correct),
+   another payload accepted (wrong), or none (rejected; a failed BCH decode is always
+   rejected). Every rate comes with its counts and a 95% Wilson interval.
+
+Writes results.txt, results.json (every number of results.txt), table.png and histogram.png.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from datetime import datetime
 from pathlib import Path
+from typing import Optional
 
 import numpy as np
-from tqdm import tqdm
 
 # Add parent directory to path for imports
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 import src.paths as paths
-from scripts.utils import discover_experiments, load_and_merge
-from scripts.utils.parallel import (
-    create_bch_pool,
-    generate_negative_bit_errors_parallel,
-    resolve_workers,
+from scripts.utils import discover_experiments
+from scripts.utils.evaluation import format_rate, outcome_lines, outcome_record, outcomes, rate_record
+from scripts.utils.negatives import (
+    Negatives,
+    Positives,
+    add_negatives_arguments,
+    bch_code_of,
+    describe_threshold,
+    find_generated_runs,
+    generated_negatives,
+    load_positives,
+    random_negatives,
+    reading_settings,
+    select_positives,
+    wanted_sources,
 )
-from src.bch_codec import BCHCodec
+from scripts.utils.parallel import codec_parameters, create_bch_pool, resolve_workers
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Calculate match rate at a fixed FPR threshold"
+        description="Calculate the three outcomes of watermarked texts at a threshold whose FPR is at most a target"
     )
     parser.add_argument(
         "--n", type=int, required=True,
@@ -48,32 +68,34 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--z", type=int, default=10000,
-        help="Number of random samples for FPR threshold estimation (default: 10000, min: 1000)"
+        help="Number of random negative words (default: 10000, min: 1000); used when --negatives is random or both"
     )
     parser.add_argument(
         "--fpr-target", type=float, default=0.01,
-        help="Target FPR (default: 0.01 = 1%%)"
+        help="Target FPR: the threshold's FPR on the calibration negatives is at most this (default: 0.01 = 1%%)"
     )
     parser.add_argument(
         "--seed", type=int, default=42,
-        help="Random seed (default: 42)"
+        help="Random seed of the random negatives (default: 42)"
     )
     parser.add_argument(
         "--workers", type=int, default=0,
-        help="Number of parallel workers for negative generation (default: 0 = auto = cpu_count)"
+        help="Number of parallel decoding workers (default: 0 = auto = cpu_count)"
     )
     parser.add_argument(
         "--output-root", type=Path, default=None,
         help="Folder whose sub-folders are the runs to analyse (default: output/). "
-             "Every run in it with this n and u is pooled, so give an experiment a folder of its own."
+             "Every watermarked run in it with this n and u is pooled, so give an experiment a folder of its own."
     )
+    add_negatives_arguments(parser, "the folder of --output-root")
     parser.add_argument(
         "--output-dir", type=Path, default=None,
         help="Write the results to exactly this folder (default: a new timestamped folder under output/)"
     )
     args = parser.parse_args()
 
-    if args.z < 1000:
+    args.sources = wanted_sources(args.negatives)
+    if "random" in args.sources and args.z < 1000:
         parser.error(f"--z must be at least 1000, got {args.z}")
 
     if not (0 < args.fpr_target < 1):
@@ -89,168 +111,165 @@ def shorten_model_name(name: str) -> str:
     return name
 
 
-def generate_negative_bit_errors(
-    bch_codec: BCHCodec,
-    z: int,
-    seed: int,
-) -> np.ndarray:
-    """
-    Generate bit_errors for z random binary sequences.
+# ---------------------------------------------------------------------------
+# evaluation
+# ---------------------------------------------------------------------------
 
-    Each random sequence is BCH decoded to find its distance to the
-    nearest valid codeword.
-
-    Args:
-        bch_codec: BCH codec instance
-        z: Number of random samples
-        seed: Random seed
-
-    Returns:
-        Array of bit_errors values for each random sequence
-    """
-    rng = np.random.default_rng(seed)
-    bit_errors_list = []
-
-    for _ in tqdm(range(z), desc="Generating negatives"):
-        random_codeword = rng.integers(0, 2, size=bch_codec.u, dtype=np.uint8)
-        _, bit_errors = bch_codec.decode(random_codeword)
-        bit_errors_list.append(bit_errors)
-
-    return np.array(bit_errors_list)
+def outcome_counts(pos: Positives, threshold: Optional[int]) -> dict:
+    return outcomes(pos.true_ids, pos.found_ids, pos.bit_errors, pos.decoded, threshold)
 
 
-def find_fpr_threshold(
-    negative_bit_errors: np.ndarray,
-    fpr_target: float
-) -> tuple[int, float]:
-    """
-    Find bit_error threshold that achieves target FPR.
-
-    FPR = proportion of negative samples with bit_errors <= threshold.
-
-    Args:
-        negative_bit_errors: Array of bit_errors for negative samples
-        fpr_target: Target FPR (e.g., 0.01 for 1%)
-
-    Returns:
-        Tuple of (threshold, actual_fpr):
-        - threshold: bit_error value at which FPR is achieved
-        - actual_fpr: actual FPR at this threshold
-    """
-    sorted_errors = np.sort(negative_bit_errors)
-    z = len(sorted_errors)
-
-    # Find index corresponding to target FPR percentile
-    # FPR = count(bit_errors <= threshold) / z
-    # We want threshold such that fpr_target * z samples are below it
-    fpr_index = int(fpr_target * z) - 1
-    fpr_index = max(0, fpr_index)
-
-    threshold = int(sorted_errors[fpr_index])
-
-    # Calculate actual FPR at this threshold
-    actual_fpr = np.mean(negative_bit_errors <= threshold)
-
-    return threshold, actual_fpr
-
-
-def calculate_match_rate_for_model(
-    model: str,
-    model_paths: list,
-    threshold: int,
-) -> tuple[dict, np.ndarray]:
-    """
-    Calculate match rate for a specific model at the given threshold.
-
-    Args:
-        model: Model name
-        model_paths: List of experiment directory paths for this model
-        threshold: bit_error threshold (samples <= threshold are positives)
-
-    Returns:
-        Tuple of (stats_dict, bit_errors_array):
-        - stats_dict: model, total, tp, match_rate_at_fpr, match_rate
-        - bit_errors_array: bit_errors for successful watermarks (for histogram)
-    """
-    df = load_and_merge(model_paths)
-
-    total_samples = len(df)
-
-    # Apply threshold only to successfully decoded watermark rows
-    successful = df[df["successful_watermark"]]
-    tp = int((successful["bit_errors"] <= threshold).sum())
-    match_rate_at_fpr = tp / total_samples if total_samples > 0 else 0.0
-
-    # Match rate: successful decodes / total samples
-    n_successful = int(df["successful_watermark"].sum())
-    match_rate = n_successful / total_samples if total_samples > 0 else 0.0
-
-    stats = {
-        "model": model,
-        "total": total_samples,
-        "tp": tp,
-        "match_rate_at_fpr": match_rate_at_fpr,
-        "match_rate": match_rate,
+def evaluate_model(pos: Positives, negative_sets: dict[str, Negatives], target: float) -> dict:
+    """Thresholds from each source of negatives, their FPR on every test half, and the outcomes."""
+    thresholds = {}
+    for source, negatives in negative_sets.items():
+        threshold = negatives.threshold(target)
+        record = threshold.record()
+        record["calibration_decoded"] = int(negatives.half(True)[1].sum())
+        record["fpr_test"] = {test_source: rate_record(*test_negatives.false_positives(threshold.value))
+                              for test_source, test_negatives in negative_sets.items()}
+        record["outcomes"] = outcome_record(outcome_counts(pos, threshold.value))
+        thresholds[source] = record
+    headline = "generated" if "generated" in negative_sets else "random"
+    return {
+        "model": pos.model,
+        "runs": pos.runs,
+        "datasets": pos.datasets,
+        "secret_keys": pos.secret_keys,
+        "texts_scored": pos.scored,
+        "texts_short": pos.short,
+        "distinct_prompts": pos.distinct_prompts,
+        "bch_decoded": rate_record(int(pos.decoded.sum()), pos.scored),
+        "without_threshold": outcome_record(outcome_counts(pos, None)),
+        "negatives": {source: negatives.summary() for source, negatives in negative_sets.items()},
+        "thresholds": thresholds,
+        "headline_source": headline,
     }
 
-    bit_errors = successful["bit_errors"].values
 
-    return stats, bit_errors
-
-
-def create_results_txt(
-    args: argparse.Namespace,
-    threshold: int,
-    actual_fpr: float,
-    negative_bit_errors: np.ndarray,
-    results: list[dict],
-    output_path: Path
-) -> None:
-    """Write detailed results to text file."""
-    with open(output_path, "w") as f:
-        f.write("=" * 60 + "\n")
-        f.write(f"Match Rate @ FPR = {args.fpr_target * 100:.2f}% Analysis\n")
-        f.write("=" * 60 + "\n\n")
-
-        f.write("Parameters:\n")
-        f.write(f"  n (watermark bits): {args.n}\n")
-        f.write(f"  u (codeword length): {args.u}\n")
-        f.write(f"  z (negative samples): {args.z}\n")
-        f.write(f"  seed: {args.seed}\n")
-        f.write(f"  target FPR: {args.fpr_target * 100:.2f}%\n\n")
-
-        f.write("FPR Threshold Calculation:\n")
-        f.write(f"  bit_error threshold: {threshold}\n")
-        negatives_below = int(np.sum(negative_bit_errors <= threshold))
-        f.write(f"  actual FPR: {actual_fpr * 100:.2f}% ")
-        f.write(f"({negatives_below}/{args.z} negatives below threshold)\n\n")
-
-        f.write("Model Results:\n")
-        f.write("-" * 60 + "\n")
-
-        for r in results:
-            f.write(f"Model: {r['model']}\n")
-            f.write(f"  Total samples: {r['total']}\n")
-            f.write(f"  True Positives (TP): {r['tp']}\n")
-            f.write(f"  Match rate: {r['match_rate'] * 100:.2f}%\n")
-            f.write(f"  Match Rate @ FPR: {r['match_rate_at_fpr'] * 100:.2f}%\n")
-            f.write("-" * 60 + "\n")
-
-        f.write("\nSummary Table:\n")
-        max_model_len = max(len(r["model"]) for r in results)
-        header = f"  {'Model':<{max_model_len}}  Match     Match Rate @ FPR={actual_fpr * 100:.2f}%"
-        f.write(header + "\n")
-        for r in results:
-            f.write(f"  {r['model']:<{max_model_len}}  {r['match_rate'] * 100:5.2f}%    {r['match_rate_at_fpr'] * 100:.2f}%\n")
+def check_consistency(result: dict) -> None:
+    """The numbers of one model add up (docker/check_env.py runs the same checks on results.json)."""
+    scored = result["texts_scored"]
+    blocks = [("without threshold", result["without_threshold"])]
+    blocks += [(f"threshold from {s}", r["outcomes"]) for s, r in result["thresholds"].items()]
+    for name, block in blocks:
+        parts = [block[key]["k"] for key in ("correct", "wrong", "rejected")]
+        assert sum(parts) == block["scored"] == scored, (name, block)
+        assert block["wrong_among_accepted"]["n"] == parts[0] + parts[1], (name, block)
+    for source, record in result["thresholds"].items():
+        cal = record["calibration_fpr"]
+        assert cal["k"] <= np.floor(record["target_fpr"] * cal["n"] + 1e-9), (source, record)
 
 
-def create_table_png(
-    results: list[dict],
-    actual_fpr: float,
-    args: argparse.Namespace,
-    output_path: Path
-) -> None:
-    """Create summary table as PNG image."""
+# ---------------------------------------------------------------------------
+# outputs
+# ---------------------------------------------------------------------------
+
+SOURCE_TITLES = {
+    "generated": "generated text without a watermark (bias-0 runs of this model)",
+    "random": "random words",
+}
+
+
+def _rate(record: dict) -> str:
+    return format_rate(record["k"], record["n"])
+
+
+def _counts(block: dict) -> dict:
+    """outcome_record back to the counts outcome_lines takes."""
+    return {"scored": block["scored"], "correct": block["correct"]["k"], "wrong": block["wrong"]["k"],
+            "rejected": block["rejected"]["k"], "decode_failed": block["decode_failed"]}
+
+
+def results_lines(args: argparse.Namespace, code: dict, results: list[dict], random_set: Optional[Negatives]) -> list[str]:
+    target = f"{args.fpr_target * 100:.2f}%"
+    lines = ["=" * 70, f"Match Rate @ FPR <= {target} Analysis", "=" * 70, ""]
+    lines += [
+        "Parameters:",
+        f"  n (watermark bits): {args.n}",
+        f"  u (codeword length): {args.u}",
+        f"  BCH code: m={code['m']}, k={code['k']}, corrects t={code['t']} bits; a decode with more than t "
+        f"wrong bits fails and is never accepted",
+        f"  negatives: {args.negatives}",
+        f"  target FPR: {target} (the threshold's FPR on the calibration negatives is at most this)",
+    ]
+    if random_set is not None:
+        lines += [f"  z (random negatives): {args.z}", f"  seed (random negatives): {args.seed}"]
+    lines += [
+        "",
+        "Rules:",
+        "  A text is scored when u bits were read from it; shorter texts are counted apart, not in the shares.",
+        "  A text is accepted when its BCH decode succeeds and bit_errors <= threshold.",
+        "  Outcomes of a scored watermarked text: correct ID accepted, wrong ID accepted, rejected.",
+        "  FPR: share of non-watermarked texts accepted with any ID (failed decodes count in the denominator).",
+        "  Negatives with odd prompt numbers (random words: odd positions) set the threshold; even ones test it.",
+        "  Intervals: 95% Wilson.",
+        "",
+    ]
+    if random_set is not None:
+        s = random_set.summary()
+        lines += [
+            "Random negatives (the same for every model):",
+            f"  words: {s['texts']} (calibration {s['calibration']}, test {s['test']}); "
+            f"BCH decode succeeded for {s['bch_decoded']}",
+            "",
+        ]
+
+    lines += ["Model Results:", "-" * 70]
+    for r in results:
+        short = "unknown (a run has no short_generations.csv)" if r["texts_short"] is None else r["texts_short"]
+        lines += [
+            f"Model: {r['model']}",
+            f"  Watermarked runs: {len(r['runs'])} (datasets: {', '.join(r['datasets'])}); secret keys: {r['secret_keys']}",
+            f"  Texts scored (u bits read): {r['texts_scored']}, from "
+            f"{'an unknown number of' if r['distinct_prompts'] is None else r['distinct_prompts']} distinct prompts",
+            f"  Texts shorter than u bits (not scored): {short}",
+            f"  BCH decode succeeded: {_rate(r['bch_decoded'])}",
+            "  Without a threshold (every successful decode accepted):",
+        ]
+        lines += outcome_lines(_counts(r["without_threshold"]), "    ")
+        if "generated" in r["negatives"]:
+            g = r["negatives"]["generated"]
+            lines += [
+                "  Generated negatives:",
+                f"    runs: {len(g['runs'])}; texts: {g['texts']} from {g['distinct_prompts']} distinct prompts; "
+                f"secret keys: {g['secret_keys']}",
+                f"    calibration {g['calibration']}, test {g['test']}; BCH decode succeeded for {g['bch_decoded']}; "
+                f"left out (fewer than u bits read): {g['left_out_fewer_than_u_bits']}",
+            ]
+        for source, record in r["thresholds"].items():
+            headline = "  [headline]" if source == r["headline_source"] else ""
+            lines += [
+                f"  Threshold from {SOURCE_TITLES[source]}:{headline}",
+                f"    {describe_threshold(record['threshold'])}",
+                f"    FPR on the calibration negatives: {_rate(record['calibration_fpr'])} "
+                f"({record['calibration_decoded']} of them decoded at all)",
+            ]
+            for test_source, fpr in record["fpr_test"].items():
+                lines.append(f"    FPR on the {test_source} test negatives: {_rate(fpr)}")
+            lines += outcome_lines(_counts(record["outcomes"]), "    ")
+        lines.append("-" * 70)
+
+    lines += ["", "Summary (headline threshold of each model):"]
+    width = max(len(shorten_model_name(r["model"])) for r in results) + 2
+    lines.append(f"  {'Model':<{width}}{'Negatives':<11}{'Threshold':<11}Correct ID accepted")
+    for r in results:
+        record = r["thresholds"][r["headline_source"]]
+        t = "none" if record["threshold"] is None else str(record["threshold"])
+        lines.append(f"  {shorten_model_name(r['model']):<{width}}{r['headline_source']:<11}{t:<11}"
+                     f"{_rate(record['outcomes']['correct'])}")
+    return lines
+
+
+def _short_rate(record: dict) -> str:
+    if record["n"] == 0:
+        return "n/a"
+    low, high = record["wilson95"]
+    return f"{100 * record['rate']:.1f}% [{100 * low:.1f}, {100 * high:.1f}]"
+
+
+def create_table_png(results: list[dict], args: argparse.Namespace, output_path: Path) -> None:
+    """Create summary table as PNG image (headline threshold of each model)."""
     try:
         import matplotlib.pyplot as plt
     except ImportError:
@@ -259,23 +278,22 @@ def create_table_png(
 
     cell_data = []
     for r in results:
+        record = r["thresholds"][r["headline_source"]]
+        o = record["outcomes"]
+        fpr = record["fpr_test"][r["headline_source"]]
         cell_data.append([
             shorten_model_name(r["model"]),
-            f"{r['total']}",
-            f"{r['tp']}",
-            f"{r['match_rate'] * 100:.1f}%",
-            f"{r['match_rate_at_fpr'] * 100:.1f}%"
+            f"{r['texts_scored']}" + ("" if r["texts_short"] is None else f" (+{r['texts_short']} short)"),
+            f"{r['headline_source']}: " + ("none" if record["threshold"] is None else f"<= {record['threshold']}"),
+            _short_rate(o["correct"]),
+            _short_rate(o["wrong"]),
+            _short_rate(o["rejected"]),
+            f"{fpr['k']}/{fpr['n']}",
         ])
 
-    col_labels = [
-        "Model",
-        "Total",
-        "True Positives",
-        "Match Rate",
-        f"Match Rate@FPR={actual_fpr * 100:.2f}%",
-    ]
+    col_labels = ["Model", "Scored texts", "Threshold", "Correct ID", "Wrong ID", "Rejected", "FPR (test)"]
 
-    fig, ax = plt.subplots(figsize=(9, max(2, len(results) * 0.5 + 1)))
+    fig, ax = plt.subplots(figsize=(14, max(2, len(results) * 0.5 + 1)))
     ax.axis("off")
 
     table = ax.table(
@@ -285,28 +303,25 @@ def create_table_png(
         cellLoc="center",
     )
     table.auto_set_font_size(False)
-    table.set_fontsize(9)
+    table.set_fontsize(8)
     table.scale(1.0, 1.5)
 
-    # Set column widths: wider for model name, narrower for numbers
-    col_widths = [0.32, 0.12, 0.16, 0.15, 0.18]
+    col_widths = [0.20, 0.12, 0.13, 0.15, 0.15, 0.15, 0.10]
     for i, width in enumerate(col_widths):
         for row in range(len(cell_data) + 1):
             table[(row, i)].set_width(width)
 
-    # Style header row
     for i in range(len(col_labels)):
         table[(0, i)].set_facecolor("#4472C4")
         table[(0, i)].set_text_props(color="white", weight="bold")
 
-    # Alternate row colors
     for i in range(1, len(cell_data) + 1):
         color = "#D9E2F3" if i % 2 == 0 else "white"
         for j in range(len(col_labels)):
             table[(i, j)].set_facecolor(color)
 
     plt.title(
-        f"Match Rate @ FPR={actual_fpr * 100:.2f}% (n={args.n}, u={args.u}, z={args.z})",
+        f"Outcomes at FPR <= {args.fpr_target * 100:.2f}% (n={args.n}, u={args.u}; 95% Wilson intervals)",
         fontsize=11,
         fontweight="bold",
         pad=20
@@ -318,91 +333,66 @@ def create_table_png(
 
 
 def create_histogram_png(
-    negative_bit_errors: np.ndarray,
-    model_bit_errors: dict[str, np.ndarray],
-    threshold: int,
-    actual_fpr: float,
+    positives: dict[str, Positives],
+    generated: dict[str, Negatives],
+    random_set: Optional[Negatives],
+    results: list[dict],
+    code: dict,
     args: argparse.Namespace,
-    output_path: Path
+    output_path: Path,
 ) -> None:
-    """Create per-model histogram subplots comparing each model's bit errors to negatives."""
+    """Per model: bit_errors of the watermarked texts against those of each source of negatives."""
     try:
         import matplotlib.pyplot as plt
     except ImportError:
         print("Warning: matplotlib not installed, skipping histogram.png")
         return
 
-    n_models = len(model_bit_errors)
+    n_models = len(results)
     if n_models == 0:
         return
 
-    # Determine grid layout (2 columns, variable rows)
     n_cols = 2
     n_rows = (n_models + n_cols - 1) // n_cols
+    fig, axes = plt.subplots(n_rows, n_cols, figsize=(12, 4 * n_rows), squeeze=False)
 
-    fig, axes = plt.subplots(
-        n_rows, n_cols,
-        figsize=(12, 4 * n_rows),
-        squeeze=False
-    )
-
-    # Determine shared bin edges across all data
-    all_positives = np.concatenate(list(model_bit_errors.values()))
-    max_errors = max(negative_bit_errors.max(), all_positives.max())
+    arrays = [p.bit_errors for p in positives.values()] + [g.bit_errors for g in generated.values()]
+    if random_set is not None:
+        arrays.append(random_set.bit_errors)
+    max_errors = max([int(a.max()) for a in arrays if len(a)] + [code["t"] + 1])
     bins = np.arange(0, max_errors + 2) - 0.5
+    styles = {"generated": dict(color="darkorange", linestyle="-."), "random": dict(color="red", linestyle=":")}
 
-    # Plot each model in its subplot
-    for idx, (model, pos_errors) in enumerate(model_bit_errors.items()):
-        row = idx // n_cols
-        col = idx % n_cols
-        ax = axes[row, col]
-
-        # Plot negative distribution
-        ax.hist(
-            negative_bit_errors,
-            bins=bins,
-            alpha=0.45,
-            label=f"Random (n={args.z})",
-            color="red",
-            density=True
-        )
-
-        # Plot successfully recovered watermarks (true positives)
-        n_tp = len(pos_errors)
-
-        if n_tp > 0:
-            ax.hist(
-                pos_errors,
-                bins=bins,
-                alpha=0.6,
-                label=f"TP (n={n_tp})",
-                color="darkgreen",
-                density=True
-            )
-
-        # Draw threshold line
-        ax.axvline(
-            threshold + 0.5,
-            color="black",
-            linestyle="--",
-            linewidth=1.5,
-            label=f"Threshold={threshold}"
-        )
-
+    for idx, r in enumerate(results):
+        ax = axes[idx // n_cols, idx % n_cols]
+        model = r["model"]
+        pos = positives[model]
+        if random_set is not None:
+            ax.hist(random_set.bit_errors, bins=bins, alpha=0.35, color="red", density=True,
+                    label=f"Random words (n={random_set.total})")
+        if model in generated:
+            ax.hist(generated[model].bit_errors, bins=bins, alpha=0.45, color="darkorange", density=True,
+                    label=f"Generated, no watermark (n={generated[model].total})")
+        if pos.scored:
+            ax.hist(pos.bit_errors, bins=bins, alpha=0.6, color="darkgreen", density=True,
+                    label=f"Watermarked (n={pos.scored})")
+        ax.axvline(code["t"] + 0.5, color="black", linestyle="--", linewidth=1.5,
+                   label=f"BCH limit t={code['t']} (beyond: decode fails)")
+        for source, record in r["thresholds"].items():
+            if record["threshold"] is not None and record["threshold"] < code["t"]:
+                ax.axvline(record["threshold"] + 0.5, linewidth=1.5, **styles[source],
+                           label=f"Threshold from {source} = {record['threshold']}")
         ax.set_xlabel("Bit Errors")
         ax.set_ylabel("Density")
         ax.set_title(shorten_model_name(model))
-        ax.legend(fontsize=8)
+        ax.legend(fontsize=7)
         ax.grid(True, alpha=0.3)
 
-    # Hide unused subplots
     for idx in range(n_models, n_rows * n_cols):
-        row = idx // n_cols
-        col = idx % n_cols
-        axes[row, col].axis("off")
+        axes[idx // n_cols, idx % n_cols].axis("off")
 
     plt.suptitle(
-        f"Bit Error Distributions (n={args.n}, u={args.u}, FPR={actual_fpr * 100:.2f}%)",
+        f"Bit Error Distributions (n={args.n}, u={args.u}, target FPR {args.fpr_target * 100:.2f}%)",
         fontsize=14,
         fontweight="bold"
     )
@@ -411,103 +401,121 @@ def create_histogram_png(
     plt.close()
 
 
+# ---------------------------------------------------------------------------
+
+def negative_experiments_for(args: argparse.Namespace, experiments):
+    """The runs among which the runs without a watermark are looked for."""
+    if args.negatives_root is None:
+        return experiments
+    if args.output_root is not None and Path(args.negatives_root).resolve() == Path(args.output_root).resolve():
+        return experiments
+    return discover_experiments(args.negatives_root)
+
+
 def main() -> None:
     args = parse_args()
 
-    # Discover experiments with matching n and u
     experiments = discover_experiments(args.output_root)
-
     if experiments.empty:
         print("Error: No experiments found in output directory")
         sys.exit(1)
 
-    matching = experiments[(experiments["n"] == args.n) & (experiments["u"] == args.u)]
-
+    matching = select_positives(experiments, args.n, args.u)
     if matching.empty:
-        available = experiments[["n", "u"]].drop_duplicates().values.tolist()
-        print(f"Error: No experiments found with n={args.n}, u={args.u}")
+        available = experiments[experiments["watermarked"]][["n", "u"]].drop_duplicates().values.tolist()
+        print(f"Error: No watermarked experiments found with n={args.n}, u={args.u}")
         print(f"Available (n, u) combinations: {available}")
         sys.exit(1)
 
+    code = bch_code_of(matching)
     models = sorted(matching["model"].unique())
-
-    print(f"Found {len(models)} models with n={args.n}, u={args.u}:")
+    print(f"Found {len(models)} models with n={args.n}, u={args.u} (BCH m={code['m']}, k={code['k']}, t={code['t']}):")
     for m in models:
         print(f"  - {m}")
     print()
 
-    # Phase 1: Generate negative bit errors (parallel)
+    settings = {model: reading_settings(model, matching[matching["model"] == model]) for model in models}
+
+    # Every model's runs without a watermark are found before any slow work
+    generated_runs = {}
+    if "generated" in args.sources:
+        negative_experiments = negative_experiments_for(args, experiments)
+        root = args.negatives_root if args.negatives_root is not None else args.output_root
+        for model in models:
+            generated_runs[model] = find_generated_runs(
+                negative_experiments, model, args.n, args.u, settings[model], root, "--negatives")
+            print(f"Runs without a watermark of {model}: {len(generated_runs[model])}")
+
     workers = resolve_workers(args.workers)
-    print(f"Generating {args.z} random samples for FPR threshold ({workers} workers)...")
+    print(f"Decoding the negatives with the positives' BCH code ({workers} workers)...")
+    with create_bch_pool(n=args.n, u=args.u, workers=workers, bch_m=code["m"]) as pool:
+        params = codec_parameters(pool)
+        assert (params["m"], params["k"], params["t"]) == (code["m"], code["k"], code["t"]), (
+            f"the decoder's BCH code {params} is not the one of the runs {code}")
+        random_set = random_negatives(pool, args.u, args.z, args.seed, code["t"]) if "random" in args.sources else None
+        generated = {model: generated_negatives(pool, model, runs, args.u, code["t"])
+                     for model, runs in generated_runs.items()}
 
-    with create_bch_pool(n=args.n, u=args.u, workers=workers) as pool:
-        negative_bit_errors = generate_negative_bit_errors_parallel(
-            pool=pool,
-            u=args.u,
-            z=args.z,
-            seed=args.seed,
-        )
+    results, positives = [], {}
+    for model in models:
+        pos = load_positives(model, matching[matching["model"] == model], code["t"])
+        positives[model] = pos
+        negative_sets = {}
+        if model in generated:
+            negative_sets["generated"] = generated[model]
+        if random_set is not None:
+            negative_sets["random"] = random_set
+        result = evaluate_model(pos, negative_sets, args.fpr_target)
+        check_consistency(result)
+        results.append(result)
 
-    # Phase 2: Find FPR threshold
-    threshold, actual_fpr = find_fpr_threshold(negative_bit_errors, args.fpr_target)
+    # Highest headline match rate first
+    results.sort(key=lambda r: -(r["thresholds"][r["headline_source"]]["outcomes"]["correct"]["rate"] or 0.0))
 
-    print(f"\nFPR threshold: bit_errors <= {threshold}")
-    print(f"Actual FPR: {actual_fpr * 100:.2f}%\n")
-
-    # Phase 3: Calculate match rate per model
-    results = []
-    model_bit_errors = {}  # Per-model bit errors for histogram
-
-    for model in tqdm(models, desc="Calculating match rate"):
-        model_paths = matching[matching["model"] == model]["path"].tolist()
-        stats, bit_errors = calculate_match_rate_for_model(model, model_paths=model_paths, threshold=threshold)
-        results.append(stats)
-        model_bit_errors[model] = bit_errors
-
-    # Sort results by match rate descending
-    results.sort(key=lambda x: x["match_rate_at_fpr"], reverse=True)
-
-    # Create output directory
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    z_part = f"_z{args.z}" if random_set is not None else ""
     output_dir = Path(paths.run_dir(
         args.output_dir,
-        f"matchrate_at_fpr_n{args.n}_u{args.u}_z{args.z}_fpr{args.fpr_target}_{timestamp}",
+        f"matchrate_at_fpr_n{args.n}_u{args.u}_{args.negatives}{z_part}_fpr{args.fpr_target}_{timestamp}",
         Path(__file__).parent.parent / "output",
     ))
 
-    # Phase 4: Generate outputs
-    create_results_txt(
-        args=args,
-        threshold=threshold,
-        actual_fpr=actual_fpr,
-        negative_bit_errors=negative_bit_errors,
-        results=results,
-        output_path=output_dir / "results.txt"
-    )
+    lines = results_lines(args, code, results, random_set)
+    with open(output_dir / "results.txt", "w", encoding="utf-8", newline="\n") as f:
+        f.write("\n".join(lines) + "\n")
 
-    create_table_png(
-        results=results,
-        actual_fpr=actual_fpr,
-        args=args,
-        output_path=output_dir / "table.png"
-    )
+    document = {
+        "parameters": {
+            "n": args.n,
+            "u": args.u,
+            "bch": code,
+            "fpr_target": args.fpr_target,
+            "negatives": args.negatives,
+            "z": args.z if random_set is not None else None,
+            "seed": args.seed if random_set is not None else None,
+            "output_root": str(args.output_root) if args.output_root is not None else None,
+            "negatives_root": str(args.negatives_root) if args.negatives_root is not None else None,
+        },
+        "random_negatives": random_set.summary() if random_set is not None else None,
+        "models": results,
+    }
+    with open(output_dir / "results.json", "w", encoding="utf-8", newline="\n") as f:
+        json.dump(document, f, indent=2)
+        f.write("\n")
 
-    create_histogram_png(
-        negative_bit_errors=negative_bit_errors,
-        model_bit_errors=model_bit_errors,
-        threshold=threshold,
-        actual_fpr=actual_fpr,
-        args=args,
-        output_path=output_dir / "histogram.png"
-    )
+    create_table_png(results, args, output_dir / "table.png")
+    create_histogram_png(positives, generated, random_set, results, code, args, output_dir / "histogram.png")
 
-    # Print summary
     print(f"\nResults saved to: {output_dir}")
-    print(f"\nThreshold: bit_errors <= {threshold} (FPR = {actual_fpr * 100:.2f}%)")
-    print("\nSummary:")
-    print("-" * 50)
+    print("\nSummary (headline threshold of each model):")
+    print("-" * 70)
     for r in results:
-        print(f"  {shorten_model_name(r['model']):<35} Match Rate = {r['match_rate_at_fpr'] * 100:.2f}%")
+        record = r["thresholds"][r["headline_source"]]
+        print(f"  {shorten_model_name(r['model']):<30} from {r['headline_source']} negatives: "
+              f"{describe_threshold(record['threshold'])}")
+        print(f"    correct ID accepted: {_rate(record['outcomes']['correct'])}")
+        print("    FPR on test negatives: "
+              + "; ".join(f"{s} {_rate(v)}" for s, v in record["fpr_test"].items()))
 
 
 if __name__ == "__main__":

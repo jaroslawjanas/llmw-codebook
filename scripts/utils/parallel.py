@@ -33,69 +33,42 @@ def _init_worker(n: int, u: int, bch_m: Optional[int]) -> None:
     _worker_codec = BCHCodec(n=n, u=u, bch_m=bch_m)
 
 
-# Random samples per chunk when negatives are generated. It is fixed, so that the
-# samples do not depend on how many workers a machine has.
+# Random words per chunk when the random negatives are drawn. It is fixed, so that
+# the words do not depend on how many workers a machine has.
 NEGATIVE_CHUNK = 100
 
 
 # ---- Worker functions (module-level for pickling) ----
 
-def _negative_chunk_worker(args: tuple) -> list[int]:
+def _codec_parameters_worker(_: object = None) -> dict:
+    p = _worker_codec.params
+    return {"m": p.m, "n0": p.n0, "k": p.k, "t": p.t, "padding": p.padding, "shortening": p.shortening}
+
+
+def _decode_words_worker(words: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """BCH-decode a block of words: (payload found, bit_errors) per word."""
+    found = np.empty(len(words), dtype=np.int64)
+    errors = np.empty(len(words), dtype=np.int64)
+    for i, word in enumerate(words):
+        found[i], errors[i] = _worker_codec.decode_int(word)
+    return found, errors
+
+
+def _attack_words_worker(args: tuple) -> tuple:
+    """Attack every word of a block with one attack and budget, then BCH-decode it.
+
+    args: (tag, attack_type, budget, words, seed_entropy). The words are attacked in
+    order with one random stream, np.random.default_rng(seed_entropy).
     """
-    Process a chunk of random codeword decodes for FPR threshold estimation.
-
-    Args:
-        args: (chunk_size, seed_sequence): the chunk's own spawned SeedSequence
-
-    Returns:
-        List of bit_errors for this chunk
-    """
-    chunk_size, seed_sequence = args
-    rng = np.random.default_rng(seed_sequence)
-
-    results = []
-    for _ in range(chunk_size):
-        random_codeword = rng.integers(0, 2, size=_worker_codec.u, dtype=np.uint8)
-        _, bit_errors = _worker_codec.decode(random_codeword)
-        results.append(bit_errors)
-    return results
-
-
-def _attack_budget_worker(args: tuple) -> tuple[str, int, int]:
-    """
-    Evaluate one (attack_type, budget) pair across all samples.
-
-    Args:
-        args: (attack_type, budget, decoded_codewords, original_watermarks,
-               threshold, seed)
-
-    Returns:
-        (attack_type, budget, tp_count)
-    """
-    attack_type, budget, decoded_codewords, original_watermarks, threshold, seed = args
-
-    from scripts.attack_robustness import (
-        apply_substitution_attack,
-        apply_insertion_attack,
-        apply_deletion_attack,
-    )
-    attack_fn_map = {
-        "substitution": apply_substitution_attack,
-        "insertion": apply_insertion_attack,
-        "deletion": apply_deletion_attack,
-    }
-    attack_fn = attack_fn_map[attack_type]
-
-    rng = np.random.default_rng(seed + budget)
-    tp = 0
-
-    for i, decoded_codeword in enumerate(decoded_codewords):
-        attacked_codeword = attack_fn(decoded_codeword, budget, rng)
-        recovered_watermark, bit_errors = _worker_codec.decode_int(attacked_codeword)
-        if recovered_watermark == original_watermarks[i] and bit_errors <= threshold:
-            tp += 1
-
-    return attack_type, budget, tp
+    tag, attack_type, budget, words, seed_entropy = args
+    from scripts.attack_robustness import ATTACKS
+    attack_fn = ATTACKS[attack_type]
+    rng = np.random.default_rng(seed_entropy)
+    found = np.empty(len(words), dtype=np.int64)
+    errors = np.empty(len(words), dtype=np.int64)
+    for i, word in enumerate(words):
+        found[i], errors[i] = _worker_codec.decode_int(attack_fn(word, budget, rng))
+    return tag, attack_type, budget, found, errors
 
 
 # ---- Public API ----
@@ -125,114 +98,67 @@ def create_bch_pool(
     return ctx.Pool(workers, initializer=_init_worker, initargs=(n, u, bch_m))
 
 
-def generate_negative_bit_errors_parallel(
-    pool: mp.Pool,
-    u: int,
-    z: int,
-    seed: int,
-) -> np.ndarray:
-    """
-    Parallel version of generate_negative_bit_errors.
+def codec_parameters(pool: mp.Pool) -> dict:
+    """The BCH code the pool's workers decode with: m, n0, k, t, padding, shortening."""
+    return pool.apply(_codec_parameters_worker, (None,))
 
-    Splits z samples into chunks of NEGATIVE_CHUNK samples, each with a random
-    stream of its own, and hands the chunks to the pool's workers. The samples depend
-    on (seed, z) only: the number of workers changes how fast they are made, not
-    which ones.
 
-    Args:
-        pool: Initialized Pool with BCHCodec workers
-        u: Codeword length (for progress description)
-        z: Number of random samples
-        seed: Base random seed
+def random_negative_words(u: int, z: int, seed: int) -> np.ndarray:
+    """z random words of u bits: the random negatives, depending on (u, z, seed) only.
 
-    Returns:
-        Array of bit_errors values
+    They come in chunks of NEGATIVE_CHUNK words, each chunk with a random stream of its
+    own spawned from `seed`. The spawned SeedSequence is used whole: its "entropy" alone
+    is the parent's seed, the same for every chunk, and seeding with it once made all
+    chunks draw the same words. These are the words the scripts drew before they kept
+    the words themselves, so their bit_errors are unchanged.
     """
     sizes = [NEGATIVE_CHUNK] * (z // NEGATIVE_CHUNK)
     if z % NEGATIVE_CHUNK:
         sizes.append(z % NEGATIVE_CHUNK)
-    num_chunks = len(sizes)
-
-    # One independent stream per chunk. The spawned SeedSequence is passed on whole:
-    # its "entropy" alone is the parent's seed, the same for every chunk, and seeding
-    # with it made all chunks draw the same words.
-    child_seeds = np.random.SeedSequence(seed).spawn(num_chunks)
-    chunks = list(zip(sizes, child_seeds))
-
-    all_errors = []
-    for chunk_result in tqdm(
-        pool.imap(_negative_chunk_worker, chunks),
-        total=num_chunks,
-        desc="Generating negatives",
-    ):
-        all_errors.extend(chunk_result)
-
-    return np.array(all_errors)
+    child_seeds = np.random.SeedSequence(seed).spawn(len(sizes))
+    words = np.empty((z, u), dtype=np.uint8)
+    row = 0
+    for size, child in zip(sizes, child_seeds):
+        rng = np.random.default_rng(child)
+        for _ in range(size):
+            words[row] = rng.integers(0, 2, size=u, dtype=np.uint8)
+            row += 1
+    return words
 
 
-def evaluate_attack_robustness_parallel(
+def decode_words_parallel(
     pool: mp.Pool,
-    df,
-    attack_names: list[str],
-    max_budget: int,
-    threshold: int,
-    seed: int,
-) -> dict[str, dict[int, float]]:
+    words: np.ndarray,
+    desc: str = "Decoding",
+    block: int = 500,
+) -> tuple[np.ndarray, np.ndarray]:
+    """BCH-decode every row of `words` (shape (N, u)) in the pool.
+
+    Returns (payload found, bit_errors), one entry per word, in the order of the words.
     """
-    Parallel attack robustness evaluation for all attack types.
+    words = np.asarray(words, dtype=np.uint8)
+    if len(words) == 0:
+        return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64)
+    blocks = [words[i:i + block] for i in range(0, len(words), block)]
+    found, errors = [], []
+    for block_found, block_errors in tqdm(pool.imap(_decode_words_worker, blocks), total=len(blocks), desc=desc):
+        found.append(block_found)
+        errors.append(block_errors)
+    return np.concatenate(found), np.concatenate(errors)
 
-    Flattens all (attack_type, budget) pairs into independent tasks and
-    distributes across the pool. Each task processes all samples for one
-    (attack_type, budget) combination.
 
-    Args:
-        pool: Initialized Pool with BCHCodec workers
-        df: DataFrame with 'decoded_codeword', 'watermark', 'successful_watermark'
-        attack_names: List of attack names (e.g., ["Substitution", "Insertion", "Deletion"])
-        max_budget: Maximum attack budget
-        threshold: bit_error threshold from FPR analysis
-        seed: Random seed
+def attack_and_decode_parallel(pool: mp.Pool, jobs: list[tuple], desc: str = "Attack evaluation") -> dict:
+    """Run attack jobs in the pool.
 
-    Returns:
-        Dict mapping attack_name -> dict[budget -> match_rate_at_fpr]
+    jobs: (tag, attack_type, budget, words, seed_entropy) tuples, see _attack_words_worker.
+    Returns {(tag, attack_type, budget): (payload found, bit_errors)}.
     """
-    total = len(df)
-    successful = df[df["successful_watermark"]]
-
-    # Pre-convert data
-    decoded_codewords = [
-        np.array([int(b) for b in str(cw)], dtype=np.uint8)
-        for cw in successful["decoded_codeword"].values
-    ]
-    original_watermarks = successful["watermark"].values.astype(np.int64)
-
-    # Build task list
-    tasks = []
-    for attack_name in attack_names:
-        for budget in range(max_budget + 1):
-            tasks.append((
-                attack_name.lower(),
-                budget,
-                decoded_codewords,
-                original_watermarks,
-                threshold,
-                seed,
-            ))
-
-    # Process in parallel
-    output = {name: {} for name in attack_names}
-    for attack_type, budget, tp in tqdm(
-        pool.imap_unordered(_attack_budget_worker, tasks),
-        total=len(tasks),
-        desc="Attack evaluation",
+    out = {}
+    for tag, attack_type, budget, found, errors in tqdm(
+        pool.imap_unordered(_attack_words_worker, jobs), total=len(jobs), desc=desc,
     ):
-        # Map back to original case
-        for name in attack_names:
-            if name.lower() == attack_type:
-                output[name][budget] = tp / total if total > 0 else 0.0
-                break
-
-    return output
+        out[(tag, attack_type, budget)] = (found, errors)
+    return out
 
 
 def resolve_workers(workers: int) -> int:

@@ -1,17 +1,28 @@
 """
 AUROC Analysis for BCH Watermarks.
 
-Computes the full ROC curve and AUROC score for a single BCH experiment
-directory by comparing successful watermark bit_errors against a large pool
-of random negative samples.
+Computes the ROC curve and AUROC of one BCH run: its watermarked texts against
+negatives, texts of the same model generated without a watermark (main.py --bias 0),
+random words, or both (--negatives).
 
-Algorithm:
-1. Load experiment config and generations.csv from --input-dir
-2. Extract n, u, bch_m from config; read bit_errors of successful watermarks
-3. Generate z random binary sequences, BCH decode each to get negative bit_errors
-4. Use every unique negative bit_error as a threshold to compute (FPR, TPR) pairs
-5. AUROC = trapezoid integration over the ROC curve
-6. Output raw curve data as CSV plus summary text and plot
+Scores. A text with at least u bits read is scored. Its score is bit_errors when the
+BCH decode succeeds (at most t bits corrected), and "no score" when it fails: a failed
+decode is a rejected negative and a missed positive at every threshold. A positive also
+counts as found only with its own payload; a wrong payload is missed. A negative counts
+as a false positive with any payload.
+
+The ROC curve runs over every threshold on bit_errors, from (0, 0) up to the point where
+every successful decode is accepted, and then to (1, 1), the point that accepts every
+text, failed decodes included. AUROC is the area under that curve (trapezoids), which
+equals the probability that a positive has a lower score than a negative, with ties and
+"no score" on both sides counted as half.
+
+The operating point at --fpr-target uses the rule of matchrate_at_fpr.py: the threshold
+comes from the calibration half of the negatives (odd prompt numbers or positions), its
+false-positive rate is measured on the test half. AUROC uses all negatives.
+
+Writes roc_curve.csv (columns negatives, threshold, fpr, tpr), results.txt,
+results.json and roc_curve.png.
 """
 
 from __future__ import annotations
@@ -29,12 +40,20 @@ import pandas as pd
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 import src.paths as paths
-from scripts.utils.loading import BIT_STRING_COLUMNS
-from scripts.utils.parallel import (
-    create_bch_pool,
-    generate_negative_bit_errors_parallel,
-    resolve_workers,
+from scripts.utils.evaluation import format_rate, outcome_lines, outcome_record, outcomes, rate_record
+from scripts.utils.loading import discover_experiments, experiment_record
+from scripts.utils.negatives import (
+    Negatives,
+    Positives,
+    add_negatives_arguments,
+    describe_threshold,
+    find_generated_runs,
+    generated_negatives,
+    load_positives,
+    random_negatives,
+    wanted_sources,
 )
+from scripts.utils.parallel import codec_parameters, create_bch_pool, resolve_workers
 
 
 def parse_args() -> argparse.Namespace:
@@ -45,17 +64,22 @@ def parse_args() -> argparse.Namespace:
         "--input-dir", type=Path, required=True,
         help="Path to experiment directory containing config.json and generations.csv"
     )
+    add_negatives_arguments(parser, "the folder that holds --input-dir")
     parser.add_argument(
         "--z", type=int, default=10000,
-        help="Number of random negative samples for FPR estimation (default: 10000, min: 1000)"
+        help="Number of random negative words (default: 10000, min: 1000); used when --negatives is random or both"
     )
     parser.add_argument(
         "--seed", type=int, default=42,
-        help="Random seed for negative generation (default: 42)"
+        help="Random seed of the random negatives (default: 42)"
+    )
+    parser.add_argument(
+        "--fpr-target", type=float, default=0.01,
+        help="Target FPR of the operating point reported beside the AUROC (default: 0.01 = 1%%)"
     )
     parser.add_argument(
         "--workers", type=int, default=0,
-        help="Number of parallel workers for negative generation (default: 0 = auto = cpu_count)"
+        help="Number of parallel decoding workers (default: 0 = auto = cpu_count)"
     )
     parser.add_argument(
         "--output-dir", type=Path, default=None,
@@ -63,247 +87,190 @@ def parse_args() -> argparse.Namespace:
     )
     args = parser.parse_args()
 
-    if args.z < 1000:
+    args.sources = wanted_sources(args.negatives)
+    if "random" in args.sources and args.z < 1000:
         parser.error(f"--z must be at least 1000, got {args.z}")
 
     if not args.input_dir.exists():
         parser.error(f"--input-dir does not exist: {args.input_dir}")
 
+    if not (0 < args.fpr_target < 1):
+        parser.error(f"--fpr-target must be between 0 and 1 (exclusive), got {args.fpr_target}")
+
     return args
 
 
-def load_experiment(input_dir: Path) -> tuple[dict, pd.DataFrame]:
-    """Load config.json and generations.csv from experiment directory."""
+def load_run(input_dir: Path) -> tuple[dict, pd.DataFrame]:
+    """config.json of the run, and the run as a one-row table like discover_experiments gives."""
     config_path = input_dir / "config.json"
-    generations_path = input_dir / "generations.csv"
-
     if not config_path.exists():
         raise FileNotFoundError(f"config.json not found in {input_dir}")
-    if not generations_path.exists():
+    if not (input_dir / "generations.csv").exists():
         raise FileNotFoundError(f"generations.csv not found in {input_dir}")
-
     with open(config_path, "r") as f:
         config = json.load(f)
-
-    df = pd.read_csv(generations_path, dtype=BIT_STRING_COLUMNS)
-    return config, df
+    return config, pd.DataFrame([experiment_record(input_dir, config)])
 
 
-def extract_positive_bit_errors(df: pd.DataFrame) -> np.ndarray:
+# ---------------------------------------------------------------------------
+# the curve
+# ---------------------------------------------------------------------------
+
+def positive_scores(pos: Positives) -> np.ndarray:
+    """bit_errors of the texts decoded to their own payload; inf (no score) for the others."""
+    hit = pos.decoded & (pos.found_ids == pos.true_ids)
+    return np.where(hit, pos.bit_errors.astype(np.float64), np.inf)
+
+
+def negative_scores(negatives: Negatives) -> np.ndarray:
+    """bit_errors of the negatives decoded to any payload; inf (no score) for failed decodes."""
+    return np.where(negatives.decoded, negatives.bit_errors.astype(np.float64), np.inf)
+
+
+def compute_roc_curve(pos_scores: np.ndarray, neg_scores: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """(thresholds, fpr, tpr): a text is accepted at threshold T when its score is <= T.
+
+    The thresholds are -1 (nothing accepted), every finite score, and inf (every text
+    accepted, those without a score included).
     """
-    Extract bit_errors for successfully decoded watermarks.
-
-    Positives = rows where successful_watermark == True.
-    """
-    successful = df[df["successful_watermark"]]
-    return successful["bit_errors"].values.astype(np.int64)
-
-
-def compute_roc_curve(
-    positive_bit_errors: np.ndarray,
-    negative_bit_errors: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """
-    Compute ROC curve from positive and negative bit_errors.
-
-    Thresholds are chosen from unique negative bit_errors. For each threshold T:
-    - FPR = count(negatives <= T) / total_negatives
-    - TPR = count(positives <= T) / total_positives
-
-    Args:
-        positive_bit_errors: bit_errors for successful watermarks
-        negative_bit_errors: bit_errors for random negative samples
-
-    Returns:
-        Tuple of (thresholds, fpr_array, tpr_array):
-        - thresholds: threshold values evaluated
-        - fpr_array: false positive rate at each threshold
-        - tpr_array: true positive rate at each threshold
-    """
-    if len(positive_bit_errors) == 0:
-        raise ValueError("No successful watermarks found — cannot compute ROC curve")
-
-    pos_sorted = np.sort(positive_bit_errors)
-    neg_sorted = np.sort(negative_bit_errors)
-
-    # Use unique negative bit_errors as thresholds
-    unique_thresholds, counts = np.unique(neg_sorted, return_counts=True)
-    cumulative_neg_counts = np.cumsum(counts)
-
-    n_pos = len(pos_sorted)
-    n_neg = len(neg_sorted)
-
-    # Compute TPR at each unique threshold via binary search
-    pos_counts = np.searchsorted(pos_sorted, unique_thresholds, side="right")
-
-    fpr = cumulative_neg_counts / n_neg
-    tpr = pos_counts / n_pos
-
-    # Prepend (0, 0) to start the curve from origin
-    thresholds = np.concatenate([[unique_thresholds[0] - 1], unique_thresholds])
-    fpr = np.concatenate([[0.0], fpr])
-    tpr = np.concatenate([[0.0], tpr])
-
-    # Append (1, 1) if not already there
-    if fpr[-1] < 1.0 or tpr[-1] < 1.0:
-        max_threshold = max(unique_thresholds[-1], pos_sorted[-1]) + 1
-        thresholds = np.append(thresholds, max_threshold)
-        fpr = np.append(fpr, 1.0)
-        tpr = np.append(tpr, 1.0)
-
+    if len(pos_scores) == 0:
+        raise ValueError("No scored watermarked text: cannot compute a ROC curve")
+    if len(neg_scores) == 0:
+        raise ValueError("No negatives: cannot compute a ROC curve")
+    finite = np.concatenate([pos_scores[np.isfinite(pos_scores)], neg_scores[np.isfinite(neg_scores)]])
+    thresholds = np.concatenate([[-1.0], np.unique(finite), [np.inf]])
+    pos_sorted, neg_sorted = np.sort(pos_scores), np.sort(neg_scores)
+    tpr = np.searchsorted(pos_sorted, thresholds, side="right") / len(pos_sorted)
+    fpr = np.searchsorted(neg_sorted, thresholds, side="right") / len(neg_sorted)
     return thresholds, fpr, tpr
 
 
 def compute_auroc(fpr: np.ndarray, tpr: np.ndarray) -> float:
-    """
-    Compute AUROC using the trapezoid rule.
-
-    Args:
-        fpr: False positive rate array (monotonically increasing)
-        tpr: True positive rate array (monotonically increasing)
-
-    Returns:
-        Area under the ROC curve (between 0 and 1)
-    """
+    """Area under the ROC curve (trapezoid rule)."""
     return float(np.trapezoid(tpr, fpr))
 
 
-def create_results_txt(
-    args: argparse.Namespace,
-    config: dict,
-    input_dir: Path,
-    n_positives: int,
-    auroc: float,
-    threshold: int,
-    fpr_at_threshold: float,
-    tpr_at_threshold: float,
-    output_path: Path,
-) -> None:
-    """Write detailed results to text file."""
+def mann_whitney_auroc(pos_scores: np.ndarray, neg_scores: np.ndarray) -> float:
+    """P(positive score < negative score) + P(equal) / 2; 'no score' (inf) equals 'no score'."""
+    neg_sorted = np.sort(neg_scores)
+    below = np.searchsorted(neg_sorted, pos_scores, side="left")    # negatives with a lower score
+    at_or_below = np.searchsorted(neg_sorted, pos_scores, side="right")
+    above = len(neg_sorted) - at_or_below
+    ties = at_or_below - below
+    return float((above.sum() + 0.5 * ties.sum()) / (len(pos_scores) * len(neg_sorted)))
+
+
+# ---------------------------------------------------------------------------
+# outputs
+# ---------------------------------------------------------------------------
+
+def create_results_txt(args: argparse.Namespace, config: dict, pos: Positives, per_source: dict,
+                       output_path: Path) -> None:
     model = config["model"]["name"]
-    n = config["watermark"]["n"]
-    u = config["watermark"]["u"]
     bch = config.get("bch", {})
+    lines = ["=" * 60, "AUROC Analysis for BCH Watermarks", "=" * 60, ""]
+    lines += [
+        "Experiment:",
+        f"  Input directory: {args.input_dir}",
+        f"  Model: {model}",
+        f"  Timestamp: {config['experiment']['timestamp']}",
+        "",
+        "Parameters:",
+        f"  n (watermark bits): {config['watermark']['n']}",
+        f"  u (codeword length): {config['watermark']['u']}",
+        f"  negatives: {args.negatives}",
+    ]
+    if "random" in per_source:
+        lines += [f"  z (random negatives): {args.z}", f"  seed: {args.seed}"]
+    lines += [f"  target FPR of the operating point: {args.fpr_target * 100:.2f}%", ""]
+    if bch:
+        lines += [
+            "BCH Configuration:",
+            f"  m: {bch.get('m')}",
+            f"  n0: {bch.get('n0')}",
+            f"  k: {bch.get('k')}",
+            f"  t (error correction): {bch.get('t')}",
+            "",
+        ]
+    short = "unknown (no short_generations.csv)" if pos.short is None else pos.short
+    lines += [
+        "Watermarked texts:",
+        f"  scored (u bits read): {pos.scored}, from {pos.distinct_prompts or 'an unknown number of'} distinct prompts; "
+        f"secret keys: {pos.secret_keys}",
+        f"  shorter than u bits (not scored): {short}",
+        f"  decoded to their own payload (have a score): "
+        f"{format_rate(int(np.isfinite(positive_scores(pos)).sum()), pos.scored)}",
+        "",
+        "A failed BCH decode has no score: a missed positive and a rejected negative at every threshold.",
+        "A positive decoded to another payload is missed too. Intervals: 95% Wilson.",
+        "",
+    ]
+    for source, r in per_source.items():
+        lines += [
+            f"Negatives: {source}",
+            f"  texts: {r['negatives']['texts']} (BCH decode succeeded for {r['negatives']['bch_decoded']})",
+        ]
+        if source == "generated":
+            lines.append(f"  runs: {len(r['negatives']['runs'])}; distinct prompts: {r['negatives']['distinct_prompts']}; "
+                         f"left out (fewer than u bits read): {r['negatives']['left_out_fewer_than_u_bits']}")
+        op = r["operating_point"]
+        lines += [
+            f"  AUROC: {r['auroc']:.6f} (Mann-Whitney check: {r['auroc_mann_whitney']:.6f})",
+            f"  Operating point at FPR <= {args.fpr_target * 100:.2f}%:",
+            f"    threshold: {describe_threshold(op['threshold'])}",
+            f"    FPR on the calibration half: {format_rate(op['calibration_fpr']['k'], op['calibration_fpr']['n'])}",
+            f"    FPR on the test half: {format_rate(op['fpr_test']['k'], op['fpr_test']['n'])}",
+        ]
+        o = op["outcomes"]
+        lines += outcome_lines({"scored": o["scored"], "correct": o["correct"]["k"], "wrong": o["wrong"]["k"],
+                                "rejected": o["rejected"]["k"], "decode_failed": o["decode_failed"]}, "    ")
+        lines.append("")
+    lines.append("Note: See roc_curve.csv for the full (negatives, threshold, fpr, tpr) data.")
+    with open(output_path, "w", encoding="utf-8", newline="\n") as f:
+        f.write("\n".join(lines) + "\n")
 
-    with open(output_path, "w") as f:
-        f.write("=" * 60 + "\n")
-        f.write("AUROC Analysis for BCH Watermarks\n")
-        f.write("=" * 60 + "\n\n")
 
-        f.write("Experiment:\n")
-        f.write(f"  Input directory: {input_dir}\n")
-        f.write(f"  Model: {model}\n")
-        f.write(f"  Timestamp: {config['experiment']['timestamp']}\n\n")
-
-        f.write("Parameters:\n")
-        f.write(f"  n (watermark bits): {n}\n")
-        f.write(f"  u (codeword length): {u}\n")
-        f.write(f"  z (negative samples): {args.z}\n")
-        f.write(f"  seed: {args.seed}\n\n")
-
-        if bch:
-            f.write("BCH Configuration:\n")
-            f.write(f"  m: {bch.get('m')}\n")
-            f.write(f"  n0: {bch.get('n0')}\n")
-            f.write(f"  k: {bch.get('k')}\n")
-            f.write(f"  t (error correction): {bch.get('t')}\n\n")
-
-        f.write("Results:\n")
-        f.write(f"  Total positive samples (successful watermarks): {n_positives}\n")
-        f.write(f"  AUROC: {auroc:.6f}\n\n")
-
-        f.write("Operating Point at 1% FPR (for reference):\n")
-        f.write(f"  Threshold: bit_errors <= {threshold}\n")
-        f.write(f"  FPR: {fpr_at_threshold * 100:.4f}%\n")
-        f.write(f"  TPR: {tpr_at_threshold * 100:.4f}%\n\n")
-
-        f.write("Note: See roc_curve.csv for full (threshold, fpr, tpr) data.\n")
-
-
-def create_roc_csv(
-    thresholds: np.ndarray,
-    fpr: np.ndarray,
-    tpr: np.ndarray,
-    output_path: Path,
-) -> None:
-    """Write raw ROC curve data to CSV."""
-    df = pd.DataFrame({
-        "threshold": thresholds,
-        "fpr": fpr,
-        "tpr": tpr,
-    })
-    df.to_csv(output_path, index=False)
-
-
-def create_roc_png(
-    fpr: np.ndarray,
-    tpr: np.ndarray,
-    auroc: float,
-    model_name: str,
-    output_path: Path,
-    fpr_1pct: float | None = None,
-    tpr_1pct: float | None = None,
-) -> None:
-    """Create ROC curve plot."""
+def create_roc_png(curves: dict, model_name: str, output_path: Path) -> None:
+    """ROC curve of each source of negatives, with its operating point."""
     try:
         import matplotlib.pyplot as plt
     except ImportError:
         print("Warning: matplotlib not installed, skipping roc_curve.png")
         return
 
+    colors = {"generated": "darkorange", "random": "darkblue"}
     fig, ax = plt.subplots(figsize=(8, 8))
+    all_tpr, all_fpr = [], []
+    for source, c in curves.items():
+        ax.plot(c["fpr"], c["tpr"], color=colors[source], linewidth=2,
+                label=f"{source} negatives (AUROC = {c['auroc']:.4f})")
+        ax.plot(c["op_fpr"], c["op_tpr"], marker="o", markersize=8, color=colors[source],
+                markeredgecolor="white", markeredgewidth=1.5, zorder=5, linestyle="None",
+                label=f"{source}: threshold {c['op_label']} (correct ID {c['op_tpr'] * 100:.1f}%)")
+        all_tpr.append(c["tpr"])
+        all_fpr.append(c["fpr"])
 
-    # Plot ROC curve
-    ax.plot(
-        fpr, tpr,
-        color="darkblue",
-        linewidth=2,
-        label=f"ROC curve (AUROC = {auroc:.4f})"
-    )
-
-    # Mark 1% FPR operating point
-    if fpr_1pct is not None and tpr_1pct is not None:
-        ax.plot(
-            fpr_1pct, tpr_1pct,
-            marker="o",
-            markersize=8,
-            color="darkblue",
-            markeredgecolor="white",
-            markeredgewidth=1.5,
-            zorder=5,
-            label=f"1% FPR (TPR = {tpr_1pct * 100:.1f}%)",
-            linestyle="None"
-        )
-
-    # Plot diagonal reference (random classifier)
     ax.plot([0, 1], [0, 1], color="gray", linestyle="--", linewidth=1, label="Random (AUROC = 0.5)")
-
     ax.set_xlabel("False Positive Rate (FPR)", fontsize=12)
-    ax.set_ylabel("True Positive Rate (TPR)", fontsize=12)
+    ax.set_ylabel("True Positive Rate (correct ID accepted)", fontsize=12)
     ax.set_title(f"ROC Curve — {model_name}", fontsize=13, fontweight="bold")
-    ax.legend(loc="lower right", fontsize=10)
+    ax.legend(loc="lower right", fontsize=9)
     ax.grid(True, alpha=0.3)
     ax.set_xlim(0, 1)
-
-    # Remove top and right spines for a cleaner look
     ax.spines["top"].set_visible(False)
     ax.spines["right"].set_visible(False)
 
-    # Zoom y-axis to where the curve actually varies
+    # Zoom the y-axis to where the curves vary
+    tpr = np.concatenate(all_tpr)
+    fpr = np.concatenate(all_fpr)
     meaningful_tpr = tpr[fpr > 0]
     if len(meaningful_tpr) > 0:
         min_tpr = meaningful_tpr.min()
-        # Adaptive padding: 20% of the gap between min_tpr and 1.0.
-        # For AUROC near 1.0 this gives a very tight zoom that reveals
-        # the subtle shape of the curve instead of flattening it.
         padding = (1.0 - min_tpr) * 0.2
         y_min = max(0, min_tpr - padding)
-        # Headroom above 1.0 = 5% of the visible y-range, so the curve
-        # never touches the border but wasted space scales with the zoom.
         y_range = 1.0 - y_min
         ax.set_ylim(y_min, 1.0 + y_range * 0.05)
         ticks = ax.get_yticks()
-        # Keep only ticks at or below 1.0; ensure 1.0 is present
         ticks = ticks[ticks <= 1.0]
         if 1.0 not in ticks:
             ticks = np.append(ticks, 1.0)
@@ -316,76 +283,81 @@ def create_roc_png(
     plt.close()
 
 
-def find_fpr_threshold(
-    negative_bit_errors: np.ndarray,
-    fpr_target: float
-) -> tuple[int, float]:
-    """
-    Find bit_error threshold that achieves target FPR.
-    Reused from matchrate_at_fpr.py for the 1% reference point.
-    """
-    sorted_errors = np.sort(negative_bit_errors)
-    z = len(sorted_errors)
-
-    fpr_index = int(fpr_target * z) - 1
-    fpr_index = max(0, fpr_index)
-
-    threshold = int(sorted_errors[fpr_index])
-    actual_fpr = np.mean(negative_bit_errors <= threshold)
-
-    return threshold, actual_fpr
-
-
 def main() -> None:
     args = parse_args()
 
-    # Load experiment
     print(f"Loading experiment from: {args.input_dir}")
-    config, df = load_experiment(args.input_dir)
-
-    n = config["watermark"]["n"]
-    u = config["watermark"]["u"]
-    bch_m = config.get("bch", {}).get("m")
-    model = config["model"]["name"]
+    config, run = load_run(args.input_dir)
+    row = run.iloc[0]
+    n, u, model = int(row["n"]), int(row["u"]), row["model"]
+    bch = config.get("bch") or {}
+    if not row["watermarked"]:
+        print(f"Error: {args.input_dir} was made with bias 0: its texts carry no watermark")
+        sys.exit(1)
+    if "t" not in bch:
+        print(f"Error: config.json of {args.input_dir} has no 'bch' block with the code's t")
+        sys.exit(1)
+    t = int(bch["t"])
 
     print(f"Model: {model}")
-    print(f"n={n}, u={u}, bch_m={bch_m}")
+    print(f"n={n}, u={u}, bch_m={bch.get('m')}, t={t}")
 
-    # Extract positives
-    positive_bit_errors = extract_positive_bit_errors(df)
-    n_positives = len(positive_bit_errors)
-    print(f"Positive samples (successful watermarks): {n_positives}")
-
-    if n_positives == 0:
-        print("Error: No successful watermarks found in experiment")
+    pos = load_positives(model, run, t)
+    print(f"Scored watermarked texts: {pos.scored}")
+    if pos.scored == 0:
+        print("Error: No scored watermarked text in the experiment")
         sys.exit(1)
 
-    # Generate negatives
+    generated_runs = None
+    if "generated" in args.sources:
+        root = args.negatives_root if args.negatives_root is not None else args.input_dir.resolve().parent
+        settings = {name: row[name] for name in ("secret_key", "device", "green_fraction")}
+        generated_runs = find_generated_runs(discover_experiments(root), model, n, u, settings, root, "--negatives")
+        print(f"Runs without a watermark of {model} in {root}: {len(generated_runs)}")
+
     workers = resolve_workers(args.workers)
-    print(f"\nGenerating {args.z} random negative samples ({workers} workers)...")
+    print(f"\nDecoding the negatives ({workers} workers)...")
+    with create_bch_pool(n=n, u=u, workers=workers, bch_m=bch.get("m")) as pool:
+        params = codec_parameters(pool)
+        assert (params["k"], params["t"]) == (bch.get("k"), t), f"the decoder's BCH code {params} is not the run's {bch}"
+        negative_sets = {}
+        if generated_runs is not None:
+            negative_sets["generated"] = generated_negatives(pool, model, generated_runs, u, t)
+        if "random" in args.sources:
+            negative_sets["random"] = random_negatives(pool, u, args.z, args.seed, t)
 
-    with create_bch_pool(n=n, u=u, workers=workers, bch_m=bch_m) as pool:
-        negative_bit_errors = generate_negative_bit_errors_parallel(
-            pool=pool,
-            u=u,
-            z=args.z,
-            seed=args.seed,
-        )
+    pos_scores = positive_scores(pos)
+    per_source, curves, csv_parts = {}, {}, []
+    for source, negatives in negative_sets.items():
+        neg_scores = negative_scores(negatives)
+        thresholds, fpr, tpr = compute_roc_curve(pos_scores, neg_scores)
+        auroc = compute_auroc(fpr, tpr)
+        auroc_mw = mann_whitney_auroc(pos_scores, neg_scores)
+        assert abs(auroc - auroc_mw) < 1e-9, (auroc, auroc_mw)
 
-    # Compute ROC curve
-    print("\nComputing ROC curve...")
-    thresholds, fpr, tpr = compute_roc_curve(positive_bit_errors, negative_bit_errors)
-    auroc = compute_auroc(fpr, tpr)
+        threshold = negatives.threshold(args.fpr_target)
+        fp, total = negatives.false_positives(threshold.value)
+        counts = outcomes(pos.true_ids, pos.found_ids, pos.bit_errors, pos.decoded, threshold.value)
+        op = threshold.record()
+        op["fpr_test"] = rate_record(fp, total)
+        op["outcomes"] = outcome_record(counts)
+        per_source[source] = {
+            "negatives": negatives.summary(),
+            "auroc": auroc,
+            "auroc_mann_whitney": auroc_mw,
+            "roc_points": int(len(thresholds)),
+            "operating_point": op,
+        }
+        curves[source] = {
+            "fpr": fpr, "tpr": tpr, "auroc": auroc,
+            "op_fpr": fp / total if total else 0.0,
+            "op_tpr": counts["correct"] / counts["scored"],
+            "op_label": "none" if threshold.value is None else f"<= {threshold.value}",
+        }
+        csv_parts.append(pd.DataFrame({"negatives": source, "threshold": thresholds, "fpr": fpr, "tpr": tpr}))
+        print(f"{source} negatives: AUROC {auroc:.6f}; at FPR <= {args.fpr_target * 100:.2f}% "
+              f"({describe_threshold(threshold.value)}): correct ID {format_rate(counts['correct'], counts['scored'])}")
 
-    print(f"AUROC: {auroc:.6f}")
-    print(f"ROC points: {len(thresholds)}")
-
-    # Reference operating point at 1% FPR
-    ref_threshold, ref_fpr = find_fpr_threshold(negative_bit_errors, 0.01)
-    ref_tpr = float(np.mean(positive_bit_errors <= ref_threshold))
-    print(f"At 1% FPR threshold (bit_errors <= {ref_threshold}): TPR = {ref_tpr * 100:.2f}%")
-
-    # Create output directory
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     output_dir = Path(paths.run_dir(
         args.output_dir,
@@ -393,33 +365,33 @@ def main() -> None:
         Path(__file__).parent.parent / "output",
     ))
 
-    # Generate outputs
-    create_roc_csv(thresholds, fpr, tpr, output_path=output_dir / "roc_curve.csv")
-    create_results_txt(
-        args=args,
-        config=config,
-        input_dir=args.input_dir,
-        n_positives=n_positives,
-        auroc=auroc,
-        threshold=ref_threshold,
-        fpr_at_threshold=ref_fpr,
-        tpr_at_threshold=ref_tpr,
-        output_path=output_dir / "results.txt"
-    )
-    create_roc_png(
-        fpr=fpr,
-        tpr=tpr,
-        auroc=auroc,
-        model_name=model,
-        output_path=output_dir / "roc_curve.png",
-        fpr_1pct=ref_fpr,
-        tpr_1pct=ref_tpr,
-    )
+    pd.concat(csv_parts, ignore_index=True).to_csv(output_dir / "roc_curve.csv", index=False, lineterminator="\n")
+    create_results_txt(args, config, pos, per_source, output_dir / "results.txt")
+    document = {
+        "input_dir": str(args.input_dir),
+        "model": model,
+        "n": n,
+        "u": u,
+        "bch": bch,
+        "negatives": args.negatives,
+        "z": args.z if "random" in negative_sets else None,
+        "seed": args.seed if "random" in negative_sets else None,
+        "fpr_target": args.fpr_target,
+        "texts_scored": pos.scored,
+        "texts_short": pos.short,
+        "distinct_prompts": pos.distinct_prompts,
+        "sources": per_source,
+    }
+    with open(output_dir / "results.json", "w", encoding="utf-8", newline="\n") as f:
+        json.dump(document, f, indent=2)
+        f.write("\n")
+    create_roc_png(curves, model, output_dir / "roc_curve.png")
 
     print(f"\nResults saved to: {output_dir}")
-    print(f"  - roc_curve.csv  (raw curve data)")
-    print(f"  - results.txt    (summary)")
-    print(f"  - roc_curve.png  (plot)")
+    print("  - roc_curve.csv  (raw curve data, one curve per source of negatives)")
+    print("  - results.txt    (summary)")
+    print("  - results.json   (the numbers of results.txt)")
+    print("  - roc_curve.png  (plot)")
 
 
 if __name__ == "__main__":
