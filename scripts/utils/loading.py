@@ -38,6 +38,10 @@ def discover_experiments(output_dir: Path | str = None) -> pd.DataFrame:
           - distance: str ('hamming' or 'levenshtein')
           - codeword_generation: str ('rng', 'bch', or 'linear')
           - timestamp: str (e.g., '20260201_002241')
+          - bias: float (0 for a run without a watermark, whose texts are negatives)
+          - secret_key: str
+          - device: str ('cuda' or 'cpu': green lists differ between the two)
+          - temperature, top_p: float (decoding settings)
           - path: Path (full path to experiment directory)
     """
     if output_dir is None:
@@ -70,6 +74,11 @@ def discover_experiments(output_dir: Path | str = None) -> pd.DataFrame:
                 "distance": config["watermark"].get("distance", "hamming").replace("-triton", ""),
                 "codeword_generation": config["watermark"].get("codeword_generation", "rng"),
                 "timestamp": config["experiment"]["timestamp"],
+                "bias": float(config["watermark"].get("bias", 6.0)),
+                "secret_key": str(config["watermark"].get("secret_key", "")),
+                "device": str(config["experiment"].get("device", "cuda")).split(":")[0],
+                "temperature": float(config.get("generation", {}).get("temperature", 0.0) or 0.0),
+                "top_p": float(config.get("generation", {}).get("top_p", 1.0) or 1.0),
                 "path": exp_dir,
             })
         except (json.JSONDecodeError, KeyError):
@@ -260,3 +269,54 @@ def load_texts(source: dict, seed: int, n_texts: int | None = None) -> list[str]
         return texts
 
     return [str(item) for item in raw_items]
+
+
+# Settings that must agree between two runs whose texts are compared (a watermarked run and
+# its baseline), so that only the watermark differs. The bias is the watermark itself.
+MATCHED_SETTINGS = ("model", "dataset", "n_prompts", "seed", "temperature", "top_p", "u", "max_tokens")
+
+
+def source_generation_settings(source: dict) -> dict | None:
+    """How the texts of a run folder were generated, from its config.json; None for other sources."""
+    if source["type"] != "directory":
+        return None
+    config_path = Path(source["path"]) / "config.json"
+    if not config_path.is_file():
+        return None
+    with open(config_path, "r", encoding="utf-8") as f:
+        config = json.load(f)
+    generation = config.get("generation", {})
+    watermark = config.get("watermark", {})
+    return {
+        "model": config.get("model", {}).get("name"),
+        "dataset": config.get("dataset", {}).get("name"),
+        "n_prompts": generation.get("n_prompts"),
+        "seed": generation.get("seed"),
+        "temperature": generation.get("temperature"),
+        "top_p": generation.get("top_p"),
+        "bias": watermark.get("bias"),
+        "n": watermark.get("n"),
+        "u": watermark.get("u"),
+        "max_tokens": generation.get("max_tokens"),
+    }
+
+
+def generation_settings_lines(settings: dict[str, dict | None]) -> list[str]:
+    """Each run source's generation settings, and a warning when two of them differ in more than the bias."""
+    lines = ["How the texts were generated (from each run's config.json):"]
+    runs = {name: s for name, s in settings.items() if s is not None}
+    for name, s in settings.items():
+        if s is None:
+            lines.append(f"  {name}: not a run folder (no generation settings)")
+        else:
+            lines.append(f"  {name}: bias={s['bias']}, temperature={s['temperature']}, top_p={s['top_p']}, "
+                         f"seed={s['seed']}, prompts={s['n_prompts']}, u={s['u']}, model={s['model']}, "
+                         f"dataset={s['dataset']}")
+    if len(runs) > 1:
+        differing = [key for key in MATCHED_SETTINGS if len({str(s[key]) for s in runs.values()}) > 1]
+        if differing:
+            lines.append(f"  WARNING: the run sources differ in {', '.join(differing)}, not only in the watermark: "
+                         f"the comparison is not matched")
+        else:
+            lines.append("  The run sources differ in nothing but the watermark.")
+    return lines
