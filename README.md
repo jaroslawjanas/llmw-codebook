@@ -75,7 +75,7 @@ A smoke test with a small public model:
 python main.py --model facebook/opt-125m --n 16 --u 127 --n-prompts 5
 ```
 
-The run prints the selected code, `BCH(n0=127, k=22, t=23)`, and ends with a summary such as `Made 3 successful watermark recoveries out of 3`. Texts that end before `u` tokens are not scored, so the total can be lower than the number of prompts. In a run this short, the reported average BCH decode time is dominated by one-off compilation on the first decode; use `scripts/benchmark_bch_decode.py` for timings.
+The run prints the selected code, `BCH(n0=127, k=22, t=23)`, and ends with a summary such as `Made 3 successful watermark recoveries out of 3`. Texts that end before `u` tokens are not scored, so the total can be lower than the number of prompts; they are kept in `short_generations.csv`. In a run this short, the reported average BCH decode time is dominated by one-off compilation on the first decode; use `scripts/benchmark_bch_decode.py` for timings.
 
 A setting from the paper, 24 bits in 127 tokens with Llama 2 7B on OpenGen:
 
@@ -99,6 +99,8 @@ Each run writes `output/<model>_<dataset>_n<n>_u<u>_<timestamp>/` with `config.j
 
 - `config.json` has a `bch` block with the selected code: `m`, `n0`, `k`, `t`, `padding` and `shortening`. It also records the versions of PyTorch and transformers, and the Docker image when the run was started through `docker/run.sh`.
 - `generations.csv` has the columns `watermark`, `codeword`, `decoded_codeword`, `recovered_watermark`, `bit_errors`, `successful_watermark`, `generated_token_ids`, `decoded_token_ids` and `generated_text`.
+- `short_generations.csv` holds the texts that ended before `u` tokens, which are not scored: the prompt, the payload, the number of tokens generated, the tokens, and the bits the decoder reads from them. It is written even when it is empty.
+- During generation, a sampled token is kept only if the generated tokens come back as the same token IDs after a round trip through text (the TI correction, as on `master`; `config.json` names the check in `ti_check`). `results.txt` reports the texts in which no such token was found, and the texts whose tokens read back differently from the generated ones.
 
 `bit_errors` counts the positions where the bits read from the text differ from the codeword of the recovered payload. If at most `t` bits are wrong, the payload is recovered and `bit_errors` is the number of wrong bits. Beyond `t`, the decoder typically returns a different payload with a much larger `bit_errors`, so a threshold on `bit_errors` separates watermarked from non-watermarked text.
 
