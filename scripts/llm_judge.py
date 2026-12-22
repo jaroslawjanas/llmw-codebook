@@ -271,6 +271,9 @@ def _load_pairs(source: dict, n_texts: int | None) -> list[dict]:
             f"Re-run the experiment to generate it."
         )
 
+    if "ended" in df.columns:       # main.py --max-tokens: a text that ran to the limit has no end
+        mask &= df["ended"] != "limit"
+
     pairs = []
     for i, (_, row) in enumerate(df.loc[mask].iterrows()):
         if n_texts is not None and i >= n_texts:
@@ -281,6 +284,15 @@ def _load_pairs(source: dict, n_texts: int | None) -> list[dict]:
             "index": i,
         })
     return pairs
+
+
+def _left_out(source: dict) -> dict:
+    """How many texts of a run cannot be compared: ended before u tokens, or ran to the limit without an end."""
+    folder = source["path"]
+    short_file = os.path.join(folder, "short_generations.csv")
+    short = len(pd.read_csv(short_file)) if os.path.isfile(short_file) else None
+    ended = load_experiment(folder)["generations"].get("ended")
+    return {"short": short, "limit": int((ended == "limit").sum()) if ended is not None else 0}
 
 
 def align_pairs_by_prompt(pairs_a: list[dict], pairs_b: list[dict]) -> tuple[list[dict], list[dict]]:
@@ -301,7 +313,7 @@ def align_pairs_by_prompt(pairs_a: list[dict], pairs_b: list[dict]) -> tuple[lis
 
 
 # ---------------------------------------------------------------------------
-# Pairwise evaluation (randomized position, 1 vote per pair)
+# Pairwise evaluation (random position and one vote per pair, or both orders)
 # ---------------------------------------------------------------------------
 
 _CONDITION_ORDER = ["human", "no_watermark", "watermarked"]
@@ -326,7 +338,9 @@ def evaluate_pairwise(
     temperature: float = 0.0,
     max_tokens: int = 1024,
     verbose: bool = False,
+    both_orders: bool = False,
 ) -> list[dict]:
+    """One record per judge call: one per pair, or with both_orders two, the second with the texts swapped."""
     assert len(pairs_a) == len(pairs_b), f"Pair counts must match: {len(pairs_a)} vs {len(pairs_b)}"
     results = []
 
@@ -336,9 +350,10 @@ def evaluate_pairwise(
     for i in range(len(pairs_a)):
         pos_assignments[(i,)] = rng.random() < 0.5  # True = natural (condition_a in position A)
 
-    def _evaluate_one(idx: int):
+    def _evaluate_one(task: tuple[int, int]):
+        idx, turn = task
         pa, pb = pairs_a[idx], pairs_b[idx]
-        natural = pos_assignments[(idx,)]
+        natural = pos_assignments[(idx,)] != (turn == 1)
 
         if natural:
             text_a, text_b = pa["response"], pb["response"]
@@ -362,6 +377,7 @@ def evaluate_pairwise(
 
         return {
             "index": pa["index"],
+            "turn": turn + 1,
             "generation_a": text_a,
             "generation_b": text_b,
             "watermarked": wm_pos,
@@ -370,7 +386,7 @@ def evaluate_pairwise(
             "reasoning": raw,
         }
 
-    tasks = list(range(len(pairs_a)))
+    tasks = [(idx, turn) for idx in range(len(pairs_a)) for turn in range(2 if both_orders else 1)]
 
     with ThreadPoolExecutor(max_workers=max_concurrent) as pool:
         futures = {pool.submit(_evaluate_one, t): t for t in tasks}
@@ -383,7 +399,7 @@ def evaluate_pairwise(
                     f"watermarked={result['watermarked']}"
                 )
 
-    results.sort(key=lambda r: r["index"])
+    results.sort(key=lambda r: (r["index"], r["turn"]))
     return results
 
 
@@ -391,20 +407,35 @@ def evaluate_pairwise(
 # Output & visualization
 # ---------------------------------------------------------------------------
 
-def _count_verdicts(df: pd.DataFrame) -> tuple[int, int, int, int, int]:
-    """(watermarked wins, not-watermarked wins, ties, answered pairs, failed pairs).
-
-    A tie is the judge's answer [[C]]. A failed call or an answer without a readable choice
-    has no choice at all and is counted as failed, not as a tie.
+def _pair_outcomes(df: pd.DataFrame) -> pd.Series:
     """
-    answered_rows = df[df["choice"].notna()]
-    decided = answered_rows[answered_rows["choice"] != "C"]
-    wm_wins = int(((decided["choice"] == "A") & (decided["watermarked"] == "A") |
-                   (decided["choice"] == "B") & (decided["watermarked"] == "B")).sum())
-    nwm_wins = int(((decided["choice"] == "A") & (decided["not_watermarked"] == "A") |
-                    (decided["choice"] == "B") & (decided["not_watermarked"] == "B")).sum())
-    ties = int((answered_rows["choice"] == "C").sum())
-    return wm_wins, nwm_wins, ties, int(len(answered_rows)), int(len(df) - len(answered_rows))
+    What the judge says about each pair: "watermarked", "not_watermarked", "tie", or None if it has no
+    answer. A tie is the answer [[C]]. A failed call or an answer without a readable choice is no
+    answer, not a tie. Judged in both orders, a text wins only if it wins in both; if the winner
+    changes with the order, or one answer is a tie, the pair is a tie.
+    """
+    def of_call(row):
+        if row["choice"] is None or pd.isna(row["choice"]):
+            return None
+        return "watermarked" if row["choice"] == row["watermarked"] else (
+            "not_watermarked" if row["choice"] == row["not_watermarked"] else "tie")
+
+    def of_pair(calls):
+        calls = list(calls)
+        if any(c is None for c in calls):
+            return None
+        return calls[0] if len(set(calls)) == 1 else "tie"
+
+    calls = pd.Series([of_call(row) for _, row in df.iterrows()], index=df.index, dtype=object)
+    outcomes = {index: of_pair(group) for index, group in calls.groupby(df["index"], sort=True)}
+    return pd.Series(outcomes, dtype=object)
+
+
+def _count_verdicts(df: pd.DataFrame) -> tuple[int, int, int, int, int]:
+    """(watermarked wins, not-watermarked wins, ties, answered pairs, failed pairs), see _pair_outcomes."""
+    outcomes = _pair_outcomes(df)
+    counts = [int((outcomes == name).sum()) for name in ("watermarked", "not_watermarked", "tie")]
+    return (*counts, sum(counts), int(len(outcomes) - sum(counts)))
 
 
 def _plot_pairwise(
@@ -462,7 +493,7 @@ def _save_config(run_dir: str, args: argparse.Namespace, source_descriptions: di
             "dimension": DIMENSION,
             "n_texts": args.n_texts,
             "seed": args.seed,
-            "position_strategy": "randomize",
+            "position_strategy": "both orders" if args.both_orders else "randomize",
         },
         "sources": source_descriptions,
     }
@@ -477,6 +508,7 @@ def _output_results_pairwise(
     cost_tracker: CostTracker,
     name_a: str,
     name_b: str,
+    left_out: dict[str, dict],
 ) -> str:
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     model_clean = args.judge_model.replace("/", "_")
@@ -489,8 +521,15 @@ def _output_results_pairwise(
 
     # Summary — derive winners from choice + watermarked position. Wins and ties are taken over
     # the answered pairs; failed calls and unreadable answers are counted on their own.
-    total = len(df)
+    total = df["index"].nunique()
     wm_wins, nwm_wins, ties, answered, failed = _count_verdicts(df)
+    changed = 0     # pairs whose winner is the same position in both orders, so it depends on the order
+    if args.both_orders:
+        changed = int(df.groupby("index")["choice"].agg(lambda c: len(c) == 2 and set(c) in ({"A"}, {"B"})).sum())
+    # length of the compared texts, each pair once
+    first = df[df["turn"] == 1]
+    words = {side: float(np.mean([len(str(r["generation_a" if r[side] == "A" else "generation_b"]).split())
+                                  for _, r in first.iterrows()])) for side in ("not_watermarked", "watermarked")}
 
     valid = df[df["choice"].notna()]
     pos_a_total = len(valid)
@@ -509,6 +548,9 @@ def _output_results_pairwise(
         "wins_not_watermarked": nwm_wins,
         "ties": ties,
         "position_a_win_rate": position_a_win_rate,
+        "winner_changed_with_order": changed if args.both_orders else None,
+        "mean_words_watermarked": words["watermarked"],
+        "mean_words_not_watermarked": words["not_watermarked"],
     }]
     summary_df = pd.DataFrame(summary_records)
     summary_df.to_csv(os.path.join(run_dir, "summary.csv"), index=False)
@@ -526,7 +568,8 @@ def _output_results_pairwise(
         f"Dimension:      {DIMENSION}",
         f"N texts:        {args.n_texts}",
         f"Seed:           {args.seed}",
-        f"Position:       randomized (per-pair)",
+        "Position:       " + ("both orders; a text wins a pair only if it wins in both" if args.both_orders
+                              else "randomized (per-pair)"),
         "",
     ]
     for cond, desc in source_descriptions.items():
@@ -547,6 +590,12 @@ def _output_results_pairwise(
     lines.append(f"  not watermarked wins: {format_rate(nwm_wins, answered)}")
     lines.append(f"  ties:                 {format_rate(ties, answered)}")
     lines.append("  (shares of the answered pairs; intervals: 95% Wilson)")
+    if args.both_orders:
+        lines.append(f"  ties include the pairs whose winner changed with the order: {format_rate(changed, answered)}")
+    lines.append(f"Words per text on average: not watermarked {words['not_watermarked']:.1f}, watermarked {words['watermarked']:.1f}")
+    for side, lost in left_out.items():
+        lines.append(f"Texts left out, {side}: {'unknown' if lost['short'] is None else lost['short']} ended before u tokens, "
+                     f"{lost['limit']} ran to the limit without an end")
 
     cost = cost_tracker.to_dict()
     lines.append("")
@@ -648,6 +697,12 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--seed", type=int, default=42, help="Random seed (default: 42)")
 
+    parser.add_argument(
+        "--both-orders", action="store_true",
+        help="Judge every pair twice, with the texts swapped the second time. A text wins the pair only if it wins "
+             "in both orders; otherwise the pair is a tie (default: once, in random order)",
+    )
+
     # Rate limiting
     parser.add_argument(
         "--rate-limit", type=int, default=60,
@@ -701,6 +756,7 @@ def main():
     # --- Load prompt-response pairs ---
     conditions: dict[str, list[dict]] = {}
     source_descs: dict[str, str] = {}
+    left_out: dict[str, dict] = {}
 
     for attr_name, condition_name in [
         ("human_text", "human"),
@@ -720,6 +776,7 @@ def main():
 
         conditions[condition_name] = pairs
         source_descs[condition_name] = source_description(source)
+        left_out[condition_name] = _left_out(source)
         print(f"Loaded {len(pairs)} prompt-response pairs for '{condition_name}' from {source_descs[condition_name]}")
 
     if not conditions:
@@ -770,9 +827,10 @@ def main():
         temperature=args.judge_temperature,
         max_tokens=args.judge_max_tokens,
         verbose=args.verbose,
+        both_orders=args.both_orders,
     )
 
-    _output_results_pairwise(results, source_descs, args, cost_tracker, name_a, name_b)
+    _output_results_pairwise(results, source_descs, args, cost_tracker, name_a, name_b, left_out)
 
     # A call that failed, or an answer without a readable choice, is left out of the rates.
     # A few are harmless; many would leave the rates resting on a different set of pairs.
