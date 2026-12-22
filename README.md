@@ -66,7 +66,7 @@ A machine can name its cache and output folders once in `docker/local.conf` (cop
 | Experiment | What it does | In the paper |
 |---|---|---|
 | `match-rate-payload-sizes` | Match rate for 16, 20 and 24 bits in 127 tokens and 32 bits in 200 tokens | Table II, BCH row |
-| `match-rate-across-models` | Match rate at FPR ≤ 1% for six models on Essays and HC3 | Table III, BCH column |
+| `match-rate-across-models` | Match rate at FPR ≤ 1% for six models on Essays (all 2,064 prompts) and as many prompts of HC3, pooled and each on its own | Table III, BCH column |
 | `extraction-time` | Decoding time per read, and the parameters of the codes | Table IV, BCH row, and Table V |
 | `roc-curves` | The BCH curve; the figure with all curves is drawn on `master` | Appendix, AUROC |
 
@@ -150,7 +150,7 @@ python scripts/attack_robustness.py --n 24 --u 127 --attack-budget 0.1 --negativ
 
 **Negatives.** `--negatives` names what the threshold is set on and the false-positive rate is measured on:
 
-- `generated`: texts of the same model written without a watermark, the runs made with `main.py --bias 0`. The scripts look for them under `--negatives-root` (by default the folder of `--output-root`; for `auroc_bch.py`, the folder that holds `--input-dir`) by model name. The bits read from a text depend on the model and its tokenizer, so each model gets its own threshold. A run without a watermark must share the secret key, device and green fraction of the watermarked runs, and have a `u` at least as large: each read is cut to its first `u` bits, which are what a text of `u` tokens gives, and a text that ended between the two lengths counts when `u` bits were read from it. Every read is decoded with the code of the watermarked runs.
+- `generated`: texts of the same model written without a watermark, the runs made with `main.py --bias 0`. The scripts look for them under `--negatives-root` (by default the folder of `--output-root`; for `auroc_bch.py`, the folder that holds `--input-dir`) by model name; `matchrate_at_fpr.py` takes those on the same datasets as the watermarked runs when there are any. The bits read from a text depend on the model and its tokenizer, so each model gets its own threshold. A run without a watermark must share the secret key, device and green fraction of the watermarked runs, and have a `u` at least as large: each read is cut to its first `u` bits, which are what a text of `u` tokens gives, and a text that ended between the two lengths counts when `u` bits were read from it. Every read is decoded with the code of the watermarked runs.
 - `random`: `--z` words of `u` random bits, the same for every model. They depend on `--seed` and `--z` only, not on the number of workers.
 - `both` (the default): both, side by side, so that the two can be compared; the headline numbers use the generated ones.
 

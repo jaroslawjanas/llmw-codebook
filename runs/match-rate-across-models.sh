@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Match rate across models, at FPR at most 1%, of the BCH variant: 24 bits in 127 and in 200
-# tokens. Six models, Essays and HC3 pooled per model.
+# tokens. Six models, Essays and HC3, pooled per model and each on its own.
 #
 #   bash docker/run.sh --gpu 0,1 --name across-models -- bash runs/match-rate-across-models.sh
 #
@@ -13,7 +13,7 @@ OUT=${OUT:-output/paper}                     # results folder; the tables are in
 MODELS=${MODELS:-"meta-llama/Llama-2-7b-hf meta-llama/Llama-3.1-8B meta-llama/Llama-3.2-3B
     meta-llama/Llama-3.2-3B-Instruct mistralai/Mistral-7B-v0.1 mistralai/Mistral-7B-Instruct-v0.1"}
 DATASETS=${DATASETS:-"essays hc3"}           # of opengen, essays and hc3
-PROMPTS=${PROMPTS:-200}                      # watermarked texts per model, dataset and length
+PROMPTS=${PROMPTS:-2064}                     # watermarked texts per model, dataset and length: all of Essays, and as many of HC3 (always the same ones)
 BITS=${BITS:-24}
 TOKENS=${TOKENS:-"127 200"}                  # lengths of a text
 BIAS=${BIAS:-6}                              # strength of the watermark (delta)
@@ -32,11 +32,19 @@ for model in $MODELS; do
         cross_model_unwatermarked "$model" "$data"
     done
 done
+parts=all                                       # the datasets pooled, then each on its own
+if [ "$(wc -w <<< "$DATASETS")" -gt 1 ]; then parts="all $DATASETS"; fi
+results=()
 for u in $TOKENS; do
-    runs=()
-    for model in $MODELS; do
-        for data in $DATASETS; do runs+=("$OUT/cross_model/u$u/$(short "$model")_$(short "$data")"); done
+    for part in $parts; do
+        name="u$u"; chosen="$DATASETS"
+        if [ "$part" != all ]; then name+="_$(short "$part")"; chosen="$part"; fi
+        runs=()
+        for model in $MODELS; do
+            for data in $chosen; do runs+=("$OUT/cross_model/u$u/$(short "$model")_$(short "$data")"); done
+        done
+        match_rate "$RESULTS/$name" "$OUT/cross_model_unwatermarked" "$BITS" "$u" "${runs[@]}"
+        results+=("$RESULTS/$name/results.txt")
     done
-    match_rate "$RESULTS/u$u" "$OUT/cross_model_unwatermarked" "$BITS" "$u" "${runs[@]}"
 done
-for u in $TOKENS; do show cat "$RESULTS/u$u/results.txt"; done
+show tail -n +1 "${results[@]}"

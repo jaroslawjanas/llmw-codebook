@@ -455,8 +455,18 @@ def main() -> None:
         negative_experiments = (negative_experiments_for(args, experiments) if args.runs is None
                                 else discover_experiments(root))
         for model in models:
+            # Texts without a watermark of the same datasets, where there are any
+            datasets = set(matching.loc[matching["model"] == model, "dataset"])
+            candidates = negative_experiments
+            if not candidates.empty:
+                same = candidates[candidates["dataset"].isin(datasets)]
+                if ((same["model"] == model) & ~same["watermarked"]).any():
+                    candidates = same
+                else:
+                    print(f"Warning: {model}: no run without a watermark on {', '.join(sorted(datasets))}; "
+                          f"those of other datasets set its threshold")
             generated_runs[model] = find_generated_runs(
-                negative_experiments, model, args.n, args.u, settings[model], root, "--negatives")
+                candidates, model, args.n, args.u, settings[model], root, "--negatives")
             print(f"Runs without a watermark of {model}: {len(generated_runs[model])}")
 
     workers = resolve_workers(args.workers)
