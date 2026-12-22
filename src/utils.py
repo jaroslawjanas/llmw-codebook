@@ -32,6 +32,18 @@ def load_hf_token():
                 return None if set(token.removeprefix("hf_")) <= {"x"} else token
     return None
 
+def distinct_texts(texts: List[str]) -> List[str]:
+    """
+    The texts without repeats, each at its first place. HC3 has some questions several times. A repeat
+    would count one prompt twice, and with greedy decoding and no watermark it gives the very same text.
+    A dataset without repeats keeps its order, and so its shuffled order.
+    """
+    distinct = list(dict.fromkeys(texts))
+    if len(distinct) < len(texts):
+        print(f"Left out {len(texts) - len(distinct)} repeated prompts: {len(distinct)} different ones remain")
+    return distinct
+
+
 def get_shuffled_essays(
     dataset_name: str,
     dataset_subset: str,
@@ -57,7 +69,7 @@ def get_shuffled_essays(
         dataset_split: The name of the dataset split (e.g., "train", "validation", "test").
         dataset_column: The name of the column in the dataset to extract prompts from (e.g., "text" or "instructions").
         seed: Random seed for reproducibility.
-        n_prompts: Number of prompts to return.
+        n_prompts: Number of prompts to return. Repeated prompts are left out first.
         info: If given, a dict that receives "revision": the Hub commit of the dataset
               that was loaded, or None when it cannot be told (a data file, for one).
 
@@ -108,7 +120,7 @@ def get_shuffled_essays(
             raise ValueError(f"No text found in dataset entry at index {idx} for column '{dataset_column}' in split '{dataset_split}'.")
         all_texts.append(prompt_text)
 
-    return get_shuffled_texts(all_texts, seed, n_prompts)
+    return get_shuffled_texts(distinct_texts(all_texts), seed, n_prompts)
 
 
 class ResultsInPromptOrder:
