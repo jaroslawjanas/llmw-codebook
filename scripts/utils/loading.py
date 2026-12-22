@@ -279,7 +279,7 @@ def load_texts(source: dict, seed: int, n_texts: int | None = None) -> list[str]
 
 # Settings that must agree between two runs whose texts are compared (a watermarked run and
 # its baseline), so that only the watermark differs. The bias is the watermark itself.
-MATCHED_SETTINGS = ("model", "dataset", "n_prompts", "seed", "temperature", "top_p", "u", "max_tokens")
+MATCHED_SETTINGS = ("model", "dataset", "n_prompts", "seed", "temperature", "top_p", "u", "max_tokens", "prompt_suffix")
 
 
 def source_generation_settings(source: dict) -> dict | None:
@@ -303,7 +303,9 @@ def source_generation_settings(source: dict) -> dict | None:
         "bias": watermark.get("bias"),
         "n": watermark.get("n"),
         "u": watermark.get("u"),
-        "max_tokens": generation.get("max_tokens"),
+        # runs of before 2026-12-22 do not name these two: exactly u tokens, the prompt as it is
+        "max_tokens": generation.get("max_tokens") or watermark.get("u"),
+        "prompt_suffix": generation.get("prompt_suffix") or "",
     }
 
 

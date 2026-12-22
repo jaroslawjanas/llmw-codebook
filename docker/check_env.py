@@ -502,6 +502,68 @@ def order():
           f"({held} early arrivals held back)")
 
 
+def sentences():
+    """Where a text that goes on after its u tokens may end (src/llm_watermark.py: ends_sentence)."""
+    from src.llm_watermark import ends_sentence
+    ends = [("I loved it.", " We"), ("Great!", "\n\n"), ("Would I go back?", " Yes"), ('He said "never again."', " So"),
+            ("Best tea ever! \U0001F375", " #tea"), ("Well\u2026", " I"), ("It has 4 stars.", " The"), ("Good.", "\n1")]
+    goes_on = [("I gave it 4.", "5 stars"), ("Ask Dr.", " Smith"), ("Great for kids, e.g.", " Lego"), ("1.", " First"),
+               ("Good\n2.", " Then"), ("I loved it", " and"), ("Really?", " asked my wife"), ("Wow!", "!"), ("J.", " Smith"),
+               ("It costs $4.", "99"), ("", " A"), ("So good, ", " We")]
+    for text, following in ends:
+        assert ends_sentence(text, following), f"no sentence end seen in {text!r} before {following!r}"
+    for text, following in goes_on:
+        assert not ends_sentence(text, following), f"a sentence end seen in {text!r} before {following!r}"
+    print(f"  {len(ends)} sentence ends found, {len(goes_on)} places where a text goes on")
+
+
+def longer(folder, device="cuda"):
+    """Texts of main.py --max-tokens: at least u tokens, a proper end, and the codeword starting over."""
+    import csv
+    from src.llm_watermark import LLMWatermarkDecoder, ends_sentence
+    with open(os.path.join(folder, "config.json"), encoding="utf-8") as f:
+        config = json.load(f)
+    mark, limit = config["watermark"], config["generation"]["max_tokens"]
+    with open(os.path.join(folder, "generations.csv"), encoding="utf-8", newline="") as f:
+        rows = list(csv.DictReader(f))
+    assert rows, f"{folder}: no text of at least {mark['u']} tokens"
+    decoder = LLMWatermarkDecoder(config["model"]["name"], mark["secret_key"], mark["n"], mark["u"],
+                                  green_list_fraction=mark["green_fraction"], device=device)
+    right = {"first": [0, 0], "again": [0, 0]}
+    for row in rows:
+        ids, text = json.loads(row["generated_token_ids"]), row["generated_text"]
+        assert mark["u"] <= len(ids) == int(row["tokens_generated"]) <= limit
+        assert row["ended"] in ("sentence", "model", "limit") and (row["ended"] == "limit") == (len(ids) == limit), row["ended"]
+        if row["ended"] == "sentence":
+            assert ends_sentence(text, " The"), f"prompt {row['prompt_number']} does not end with a sentence: {text[-60:]!r}"
+        if config["generation"]["prompt_suffix"]:
+            assert config["generation"]["prompt_suffix"] not in row["prompt_text"], "the prompt was saved with the added sentence"
+        for i, bit in enumerate(decoder.decode(ids, truncate=False)[0]):
+            part = right["first" if i < mark["u"] else "again"]
+            part[0] += str(bit) == row["codeword"][i % mark["u"]]
+            part[1] += 1
+    share = {k: v[0] / max(v[1], 1) for k, v in right.items()}
+    assert right["again"][1] and share["again"] > 0.8 and share["first"] > 0.8, f"bits as in the codeword: {right}"
+    ended = {k: sum(r["ended"] == k for r in rows) for k in ("sentence", "model", "limit")}
+    print(f"  {len(rows)} texts of {min(int(r['tokens_generated']) for r in rows)} to {max(int(r['tokens_generated']) for r in rows)} tokens, "
+          f"ended: {ended}; bits as in the codeword: {share['first']:.1%} in its first round, {share['again']:.1%} after it")
+
+
+def judge():
+    """The judge's answers per pair: a text wins only if it wins in both orders."""
+    import pandas as pd
+    from scripts.llm_judge import _count_verdicts
+    # per call: the position of the watermarked text and the answer
+    pairs = {"wins both": ("AB", "AB"), "loses both": ("AB", "BA"), "always position A": ("AB", "AA"), "one tie": ("AB", "AC"),
+             "two ties": ("AB", "CC"), "no answer": ("AB", "A-")}
+    rows = [{"index": i, "turn": t + 1, "watermarked": wm, "not_watermarked": "B" if wm == "A" else "A", "choice": None if c == "-" else c}
+            for i, (places, choices) in enumerate(pairs.values()) for t, (wm, c) in enumerate(zip(places, choices))]
+    assert _count_verdicts(pd.DataFrame(rows)) == (1, 1, 3, 5, 1), _count_verdicts(pd.DataFrame(rows))
+    once = pd.DataFrame([r for r in rows if r["turn"] == 1])
+    assert _count_verdicts(once) == (4, 1, 1, 6, 0), _count_verdicts(once)
+    print("  six pairs in both orders: 1 won, 1 lost, 3 ties, 1 without an answer; judged once: 4 won, 1 lost, 1 tie")
+
+
 def outputs(*folders):
     import csv
     files_only = "--files-only" in folders
@@ -965,7 +1027,8 @@ if __name__ == "__main__":
               "order": order, "outputs": outputs, "attacks": attacks, "paper-codebook": paper_codebook,
               "paper-texts": paper_texts, "rules": rules, "unwatermarked": unwatermarked,
               "matchrate": matchrate, "attack-outcomes": attack_outcomes, "weighted": weighted, "choose": choose,
-              "datasets": datasets, "record": record}
+              "datasets": datasets, "record": record,
+              "sentences": sentences, "longer": longer, "judge": judge}
     if len(sys.argv) < 2 or sys.argv[1] not in checks:
         sys.exit(__doc__)
     checks[sys.argv[1]](*sys.argv[2:])

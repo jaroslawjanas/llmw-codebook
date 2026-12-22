@@ -6,6 +6,7 @@ https://arxiv.org/abs/2301.10226
 
 import hashlib
 import random
+import re
 import torch
 import numpy as np
 import time
@@ -22,6 +23,26 @@ from tqdm import tqdm
 from src.model_formatters import format_prompt_for_model
 from src.utils import load_hf_token
 import src.paths as paths
+
+
+# Full stops that end no sentence: abbreviations, initials, and the number of a list item
+_NO_SENTENCE_END = re.compile(
+    r"(?:\b(?:mr|mrs|ms|dr|prof|st|vs|no|jr|sr|approx|e\.g|i\.e|a\.m|p\.m|u\.s|u\.k|[a-z])|(?:^|\n)\s*\d+)\.$", re.IGNORECASE)
+
+
+def ends_sentence(text: str, following: str) -> bool:
+    """
+    Whether text ends a sentence, given what follows it. The mark is . ! ? or an ellipsis; quotes,
+    brackets and emoji may come after it. What follows has to begin with a space or a line break
+    ("4.5 stars" does not) and must not go on in lower case. A full stop that is missed does no harm,
+    the text then goes on to the next one.
+    """
+    body = re.sub(r"[^\w.!?\u2026]+$", "", text)
+    if body[-1:] not in tuple(".!?\u2026") or not following[:1].isspace():
+        return False
+    if following.lstrip()[:1].islower():
+        return False
+    return not _NO_SENTENCE_END.search(body)
 
 
 class LLMWatermarkerBase(ABC):
@@ -153,7 +174,8 @@ class LLMWatermarkEncoder(LLMWatermarkerBase):
         top_p: float = 1.0,
         hash_window: int = 1,
         ti_correction: bool = True,
-        verbose: bool = False
+        verbose: bool = False,
+        max_tokens: Optional[int] = None,
     ):
         """
         Initialize the watermarker with the specified model and parameters.
@@ -172,6 +194,9 @@ class LLMWatermarkEncoder(LLMWatermarkerBase):
             temperature: Sampling temperature (default: 0.0 = greedy sampling, higher = more random)
             hash_window: Number of previous tokens to hash together (default: 1)
             ti_correction: Enable tokenization inconsistency correction (default: True)
+            max_tokens: If larger than u, a text goes on after its u tokens, the codeword starting
+                over, up to the first sentence end, and never beyond this many tokens. Default: u,
+                a text of exactly u tokens.
         """
         # Initialize base class
         super().__init__(model_name, secret_key, n, u, green_list_fraction, seed, cache_dir, device, verbose)
@@ -183,6 +208,9 @@ class LLMWatermarkEncoder(LLMWatermarkerBase):
         self.top_p = top_p
         self.hash_window = hash_window
         self.ti_correction = ti_correction
+        self.max_tokens = u if max_tokens is None else int(max_tokens)
+        if self.max_tokens < u:
+            raise ValueError(f"max_tokens ({self.max_tokens}) is smaller than the codeword length u ({u})")
         self._ti_gave_up = False
         
         # Load model (tokenizer already loaded by base class)
@@ -442,7 +470,11 @@ class LLMWatermarkEncoder(LLMWatermarkerBase):
         bit_code: List[int],
     ) -> Tuple[str, str, List[int], str, Dict[str, int]]:
         """
-        Generate watermarked text by encoding a single codeword (u tokens).
+        Generate watermarked text by encoding a codeword: u tokens, one per bit. With max_tokens
+        larger than u the text goes on to its first sentence end after u tokens, and the codeword
+        starts over (see __init__). statistics["ended"] says why the text ended: "length" (exactly
+        u tokens), "sentence", "model" (the model ended it itself, possibly before u tokens) or
+        "limit" (max_tokens reached without a sentence end).
 
         Args:
             prompt: Input text prompt
@@ -468,7 +500,7 @@ class LLMWatermarkEncoder(LLMWatermarkerBase):
         prompt_length = len(input_ids[0])
 
         # Setup progress tracking
-        progress_bar = tqdm(range(self.u), disable=not self.verbose)
+        progress_bar = tqdm(range(self.max_tokens), disable=not self.verbose)
         tokens_generated = 0
         green_tokens_selected = 0
         red_tokens_selected = 0
@@ -476,8 +508,11 @@ class LLMWatermarkEncoder(LLMWatermarkerBase):
         ti_correction_count = 0
         self._ti_gave_up = False  # set by _sample_token when no candidate token round-trips
 
-        # Generate u tokens, one per bit in the codeword
-        for bit_idx in range(self.u):
+        ended = "length" if self.max_tokens == self.u else "limit"
+
+        # One token per bit; after u tokens the codeword starts over
+        for position in range(self.max_tokens):
+            bit_idx = position % self.u
             # Prepare input for the model
             if past_key_values is None:
                 # First generation - use the full prompt
@@ -529,7 +564,17 @@ class LLMWatermarkEncoder(LLMWatermarkerBase):
             ti_correction_count += ti_retries
 
             if next_token_id is None:
+                ended = "model"
                 break  # EOS
+
+            # A sentence end shows only by the token after it, which is then taken back
+            if position >= self.u:
+                so_far = self.tokenizer.decode(all_ids[prompt_length:-1], skip_special_tokens=True)
+                with_next = self.tokenizer.decode(all_ids[prompt_length:], skip_special_tokens=True)
+                if with_next.startswith(so_far) and ends_sentence(so_far, with_next[len(so_far):]):
+                    all_ids.pop()
+                    ended = "sentence"
+                    break
 
             tokens_generated += 1
 
@@ -551,7 +596,7 @@ class LLMWatermarkEncoder(LLMWatermarkerBase):
                     properly_encoded_tokens += 1
 
             # Update progress bar
-            progress_bar.set_description(f"Bit {bit_idx+1}/{self.u}, Green: {green_tokens_selected}, Red: {red_tokens_selected}")
+            progress_bar.set_description(f"Token {position+1}, bit {bit_idx+1}/{self.u}, Green: {green_tokens_selected}, Red: {red_tokens_selected}")
             progress_bar.update(1)
 
         progress_bar.close()
@@ -575,6 +620,7 @@ class LLMWatermarkEncoder(LLMWatermarkerBase):
             "ti_correction_count": ti_correction_count,
             # 1 if the TI correction found no token that round-trips at some position
             "ti_unresolved": int(self._ti_gave_up),
+            "ended": ended,
         }
 
         return full_text, generated_text, generated_ids, formatted_prompt, statistics

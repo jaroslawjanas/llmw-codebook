@@ -29,7 +29,7 @@ def gpu_search(base_codebook, distance, device=None):
     return CodebookLevenshteinTriton(base_codebook, device=device)
 
 
-def gpu_generation_worker(watermarker_config, batch_items, results_queue):
+def gpu_generation_worker(watermarker_config, batch_items, results_queue, prompt_suffix=""):
     """
     Producer: generates text for each prompt and puts results in queue.
     Runs in a separate process to allow GPU work to overlap with CPU search.
@@ -38,6 +38,7 @@ def gpu_generation_worker(watermarker_config, batch_items, results_queue):
         watermarker_config: Dict with LLMWatermarkEncoder configuration
         batch_items: List of (prompt_idx, prompt, codeword, watermark_identity) tuples
         results_queue: multiprocessing.Queue to put results into
+        prompt_suffix: text the model gets after every prompt; the prompt is saved without it
     """
     # Create watermarker in this process (models can't be pickled across processes)
     watermarker = LLMWatermarkEncoder(**watermarker_config)
@@ -52,7 +53,7 @@ def gpu_generation_worker(watermarker_config, batch_items, results_queue):
             torch.manual_seed(watermarker_config['seed'] + prompt_idx)
             gen_start = time.time()
             result = watermarker.generate_text(
-                prompt=prompt,
+                prompt=f"{prompt.rstrip()} {prompt_suffix}" if prompt_suffix else prompt,
                 bit_code=codeword,
             )
             gen_time = time.time() - gen_start
@@ -107,6 +108,8 @@ def main():
     parser.add_argument("--output-dir", type=str, default=None, help="Write the results to exactly this folder; result files already in it are replaced (default: a new timestamped folder under output/)")
     parser.add_argument("--no-cuda", action="store_true", help="Disable CUDA even if available")
     parser.add_argument("--context-window", type=int, default=1500, help="Maximum number of tokens to use as context for generation (default: 1500)")
+    parser.add_argument("--max-tokens", type=int, default=None, help="Let a text go on after its u tokens, the codeword starting over, up to its first sentence end and at most this many tokens (default: u, a text of exactly u tokens)")
+    parser.add_argument("--prompt-suffix", type=str, default="", help="Text the model gets after every prompt, such as a wish for the length. The prompt is saved without it")
     parser.add_argument("--temperature", "--temp", type=float, default=0.0, help="Sampling temperature (default: 0.0 = greedy sampling, higher = more random)")
     parser.add_argument("--top-p", type=float, default=1.0, help="Nucleus sampling probability threshold (default: 1.0 = disabled)")
     parser.add_argument("--hash-window", type=int, default=1, help="Number of previous tokens to hash together (default: 1)") 
@@ -128,6 +131,10 @@ def main():
         help="All GPUs generate first, then all search in parallel (requires --distance levenshtein-triton)")
 
     args = parser.parse_args()
+    if args.max_tokens is None:
+        args.max_tokens = args.u
+    elif args.max_tokens < args.u:
+        parser.error(f"--max-tokens ({args.max_tokens}) must be at least --u ({args.u})")
 
     # Set global cache
     paths.set_cache_dir(args.cache_dir)
@@ -254,7 +261,8 @@ def main():
     
     total_prompts = len(prompts)
     if args.verbose:
-        print(f"Generating {args.u} tokens per prompt with watermarking...")
+        print(f"Generating {args.u} tokens per prompt with watermarking..." if args.max_tokens == args.u else
+              f"Generating {args.u} tokens per prompt with watermarking, then on to a sentence end (at most {args.max_tokens})...")
         if args.prompt:
             print(f"Using prompt: custom")
         elif len(args.dataset) == 1:
@@ -313,6 +321,9 @@ def main():
             "top_p": args.top_p,
             "n_prompts": total_prompts,
             "seed": args.seed,
+            # larger than u: the texts go on to their first sentence end after u tokens
+            "max_tokens": args.max_tokens,
+            "prompt_suffix": args.prompt_suffix,
         },
         "experiment": {
             "timestamp": timestamp,
@@ -345,6 +356,8 @@ def main():
     # Initialize per-generation outputs DataFrame (only full-length generations will be recorded)
     # prompt_number is the number generations.txt gives the prompt: 1 for the first prompt
     generations_columns = ["prompt_number", "prompt_text", "codeword", "watermark", "decoded_codeword", "retrieved_watermark", "successful_watermark", "distance", "runner_up_distance", "generated_token_ids", "decoded_token_ids", "generated_text"]
+    if args.max_tokens > args.u:
+        generations_columns += ["tokens_generated", "ended"]
     generations_df = pd.DataFrame(columns=generations_columns)
 
     #----------------------------------------#
@@ -363,6 +376,7 @@ def main():
         'device': device,
         'context_window': args.context_window,
         'temperature': args.temperature,
+        'max_tokens': args.max_tokens,
         'top_p': args.top_p,
         'hash_window': args.hash_window,
         'verbose': args.verbose and args.synch,
@@ -437,6 +451,7 @@ def main():
     total_ti_corrections            = 0     # TI correction resamples across all generations
     total_ti_unresolved             = 0     # Texts in which the TI correction found no token that round-trips
     texts_read_back_differently     = 0     # Texts whose tokens, read back from the text, are not the generated ones
+    endings                         = {}    # With --max-tokens: how many texts ended at a sentence, by the model, at the limit
     short_generations               = []    # Texts that ended before u tokens: saved, not scored
     codebook_search_times           = []
     queue_wait_times                = []    # Time spent waiting for GPU queue
@@ -471,13 +486,14 @@ def main():
             watermarker_config=watermarker_config,
             batch_items=batch_items,
             results_queue=results_queue,
+            prompt_suffix=args.prompt_suffix,
         )
         num_active_workers = 1  # synch mode sends one sentinel
     elif num_gpus <= 1:
         # Single GPU worker (original behavior)
         p = Process(
             target=gpu_generation_worker,
-            args=(watermarker_config, batch_items, results_queue),
+            args=(watermarker_config, batch_items, results_queue, args.prompt_suffix),
             daemon=True,
         )
         p.start()
@@ -494,7 +510,7 @@ def main():
             worker_config = {**watermarker_config, 'device': f'cuda:{gpu_id}'}
             p = Process(
                 target=gpu_generation_worker,
-                args=(worker_config, worker_items, results_queue),
+                args=(worker_config, worker_items, results_queue, args.prompt_suffix),
                 daemon=True,
             )
             p.start()
@@ -576,6 +592,11 @@ def main():
         
         # Count prompts with full generation
         full_generation_prompts += 1
+        # Only for texts that may go on after u tokens: their length, and why they ended there
+        ending = ({} if args.max_tokens == args.u else
+                  {"tokens_generated": len(generated_ids), "ended": generation_statistics["ended"]})
+        if ending:
+            endings[ending["ended"]] = endings.get(ending["ended"], 0) + 1
         
         # Decode watermark
         if args.bypass_tokenization:
@@ -617,6 +638,7 @@ def main():
                 'generated_ids': generated_ids,
                 'decoded_token_ids': decoded_token_ids,
                 'generated_text': generated_text,
+                'ending': ending,
             })
         else:
             # Real-time search (default or --dedicated-search-gpu)
@@ -657,6 +679,7 @@ def main():
                 "generated_token_ids": generated_ids,
                 "decoded_token_ids": decoded_token_ids,
                 "generated_text": generated_text,
+                **ending,
             }
 
         processing_progress.update(1)
@@ -753,6 +776,7 @@ def main():
                 "generated_token_ids": ps['generated_ids'],
                 "decoded_token_ids": ps['decoded_token_ids'],
                 "generated_text": ps['generated_text'],
+                **ps['ending'],
             }
 
     #----------------------------------------#
@@ -788,6 +812,10 @@ def main():
         f.write(f"Green fraction: {args.green_fraction}\n")
         f.write(f"Bias: {args.bias}\n")
         f.write(f"Temperature: {args.temperature}\n")
+        if args.max_tokens > args.u:
+            f.write(f"Tokens: {args.u}, then on to a sentence end, at most {args.max_tokens}\n")
+        if args.prompt_suffix:
+            f.write(f"Added to every prompt: {args.prompt_suffix}\n")
         f.write(f"Device: {device}\n")
         if args.dedicated_search_gpu:
             f.write(f"Search mode: dedicated-search-gpu (search on {search_device})\n")
@@ -820,6 +848,9 @@ def main():
         f.write(f"Texts with a token the TI correction could not resolve: {total_ti_unresolved}\n")
         f.write(f"Texts read back as other tokens than generated: {texts_read_back_differently} out of {full_generation_prompts}\n")
         f.write(f"Texts shorter than u tokens (in short_generations.csv, not scored): {len(short_generations)}\n")
+        if args.max_tokens > args.u:
+            f.write(f"Texts that went on after u tokens (at most {args.max_tokens}): {endings.get('sentence', 0)} to a sentence end, "
+                    f"{endings.get('model', 0)} until the model ended them, {endings.get('limit', 0)} to the limit without an end\n")
 
         f.write("\n")
         

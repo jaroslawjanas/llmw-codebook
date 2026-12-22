@@ -107,6 +107,12 @@ step 10 "re_search.py: the same texts, searched with $second_distance" \
     python scripts/re_search.py "$out/hamming" --distance "$second_distance" --output-dir "$out/levenshtein"
 step 20 "main.py with a context window of 40 tokens (the model's cache is trimmed)" \
     python main.py "${model[@]}" "${cuda[@]}" --distance hamming --context-window 40 --output-dir "$out/trimmed"
+step 2 "a text that goes on after its codeword ends at a sentence end" python docker/check_env.py sentences
+step 20 "main.py --max-tokens: the texts go on to a sentence end, the codeword starting over" \
+    python main.py "${model[@]}" "${cuda[@]}" --distance hamming --max-tokens 300 --prompt-suffix "Tell me all of it." --output-dir "$out/longer"
+step 5 "these texts end where they should and carry the repeated codeword" \
+    python docker/check_env.py longer "$out/longer" "$device"
+step 2 "the judge's answers are counted per pair" python docker/check_env.py judge
 step 5 "the first two runs are complete and found every payload" \
     python docker/check_env.py outputs "$out/hamming" "$out/levenshtein"
 # With so small a window the text is poor and a payload may be lost; that run only
