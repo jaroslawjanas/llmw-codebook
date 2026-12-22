@@ -5,7 +5,7 @@
 #
 #   bash docker/run.sh --gpu 0,1 --name judge -- bash runs/llm-judge.sh
 #
-# The judge is a paid outside service, one call per pair: about 200 per length and decoding.
+# The judge is a paid outside service, one call per pair, at most one per prompt, length and decoding.
 # DECODINGS="greedy nucleus" adds a second matched pair, both sampled.
 
 # ---- Settings, with the paper's values. For one start: env NAME=value bash runs/llm-judge.sh
@@ -14,7 +14,7 @@
 OUT=${OUT:-output/paper}                             # results folder; the tables and figures are in its results/
 MODEL=${MODEL:-mistralai/Mistral-7B-Instruct-v0.1}
 DATASET=${DATASET:-sar}                              # opengen, essays, hc3, sar, or in full: "PATH CONFIG SPLIT COLUMN"
-PROMPTS=${PROMPTS:-all}                              # all: 204
+PROMPTS=${PROMPTS:-all}                              # all: 5,000
 BITS=${BITS:-20}
 TOKENS=${TOKENS:-"127 200"}                          # lengths of a text
 BIAS=${BIAS:-6}                                      # strength of the watermark (delta)
