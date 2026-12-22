@@ -81,6 +81,18 @@ class ResultsInPromptOrder:
             waited = 0.0
 
 
+def distinct_texts(texts: List[str]) -> List[str]:
+    """
+    The texts without repeats, each at its first place. HC3 has some questions several times. A repeat
+    would count one prompt twice, and with greedy decoding and no watermark it gives the very same text.
+    A dataset without repeats keeps its order, and so its shuffled order.
+    """
+    distinct = list(dict.fromkeys(texts))
+    if len(distinct) < len(texts):
+        print(f"Left out {len(texts) - len(distinct)} repeated prompts: {len(distinct)} different ones remain")
+    return distinct
+
+
 def get_shuffled_essays(
     dataset_name: str,
     dataset_subset: str,
@@ -106,7 +118,7 @@ def get_shuffled_essays(
         dataset_split: The name of the dataset split (e.g., "train", "validation", "test").
         dataset_column: The name of the column in the dataset to extract prompts from (e.g., "text" or "instructions").
         seed: Random seed for reproducibility.
-        n_prompts: Number of prompts to return. If None, return all prompts.
+        n_prompts: Number of prompts to return. If None, return all prompts. Repeated prompts are left out first.
         info: If given, a dict that receives "revision": the Hub commit of the dataset
               that was loaded, or None when it cannot be told (a data file, for one).
 
@@ -145,22 +157,8 @@ def get_shuffled_essays(
         from src import provenance
         info["revision"] = None if builder else provenance.dataset_revision(dataset[dataset_split])
 
-    if n_prompts is None:
-        n_prompts = total_prompts_in_dataset
-    elif n_prompts > total_prompts_in_dataset:
-        raise ValueError(f"Requested {n_prompts} prompts but dataset '{dataset_name}' "
-                         f"({dataset_subset} subset, {dataset_split} split) only contains {total_prompts_in_dataset} entries.")
-    
-    # Create a list of indices and shuffle them
-    prompt_indices = list(range(total_prompts_in_dataset))
-    random.shuffle(prompt_indices)
-    
-    # Get the first n_prompts indices
-    selected_indices = prompt_indices[:n_prompts]
-    
-    # Extract the prompts
-    prompts = []
-    for idx in selected_indices:
+    texts = []
+    for idx in range(total_prompts_in_dataset):
         prompt_data = dataset[dataset_split][idx]
         try:
             prompt_text = prompt_data[dataset_column]
@@ -169,6 +167,17 @@ def get_shuffled_essays(
                              f"Available columns: {list(prompt_data.keys())}")
         if not prompt_text:
             raise ValueError(f"No text found in dataset entry at index {idx} for column '{dataset_column}' in split '{dataset_split}'.")
-        prompts.append(prompt_text)
-    
-    return prompts
+        texts.append(prompt_text)
+    texts = distinct_texts(texts)
+
+    if n_prompts is None:
+        n_prompts = len(texts)
+    elif n_prompts > len(texts):
+        raise ValueError(f"Requested {n_prompts} prompts but dataset '{dataset_name}' "
+                         f"({dataset_subset} subset, {dataset_split} split) only contains {len(texts)} different ones.")
+
+    # Shuffle, and take the first n_prompts
+    random.seed(seed)
+    prompt_indices = list(range(len(texts)))
+    random.shuffle(prompt_indices)
+    return [texts[idx] for idx in prompt_indices[:n_prompts]]
