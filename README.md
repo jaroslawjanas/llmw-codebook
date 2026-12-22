@@ -369,7 +369,7 @@ Each experiment is a script in `runs/`; [Running in Docker](#running-in-docker) 
 | Experiment | What it does | In the paper |
 |---|---|---|
 | `match-rate-payload-sizes` | Match rate for 16, 20 and 24 bits on OpenGen | Table II |
-| `match-rate-across-models` | Match rate at FPR ≤ 1% for six models on Essays and HC3 | Table III |
+| `match-rate-across-models` | Match rate at FPR ≤ 1% for six models on Essays (all 2,064 prompts) and as many prompts of HC3, pooled and each on its own | Table III |
 | `extraction-time` | Search time per read | Table IV |
 | `attack-robustness` | Word deletion, insertion, synonyms and paraphrasing; reads that grew are searched cut to `u` bits and in full (`LENGTHS`) | Fig. 2 (cut) |
 | `roc-curves` | ROC curves and AUROC | Appendix, AUROC |
@@ -397,7 +397,7 @@ python main.py --model meta-llama/Llama-2-7b-hf \
 python scripts/re_search.py output/<run> --distance levenshtein-triton
 ```
 
-**Match rate at FPR ≤ 1% across models.** Run `main.py` with `--n 24` and with `--u 127` or `--u 200` for each of the six models, on the default Essays-With-Instructions dataset and on HC3. The paper's HC3 prompts are the `question` column of the `train` split. HC3 is stored on the Hub with a loading script, which the `datasets` version in `environment.yml` no longer runs, so `--dataset Hello-SimpleAI/HC3 <subset> <split> <column>` does not work with it. Name the repository's data file instead, with the commit, so that the same rows are read every time: `--dataset hf://datasets/Hello-SimpleAI/HC3@4d0ff18143b5a7e1b1e79beb540c04549d1e59d3/all.jsonl default train question` (24,322 rows; the other columns are `human_answers`, `chatgpt_answers` and `source`).
+**Match rate at FPR ≤ 1% across models.** Run `main.py` with `--n 24` and with `--u 127` or `--u 200` for each of the six models, on the default Essays-With-Instructions dataset and on HC3. The experiment uses all 2,064 prompts of Essays and 2,064 of HC3, drawn with the fixed `--seed` (earlier versions of the paper: 200 of each); a prompt that a dataset holds several times is used once. The paper's HC3 prompts are the `question` column of the `train` split. HC3 is stored on the Hub with a loading script, which the `datasets` version in `environment.yml` no longer runs, so `--dataset Hello-SimpleAI/HC3 <subset> <split> <column>` does not work with it. Name the repository's data file instead, with the commit, so that the same rows are read every time: `--dataset hf://datasets/Hello-SimpleAI/HC3@4d0ff18143b5a7e1b1e79beb540c04549d1e59d3/all.jsonl default train question` (24,322 rows; the other columns are `human_answers`, `chatgpt_answers` and `source`).
 
 `matchrate_at_fpr.py` pools every watermarked run directly under `--output-root` that matches `--n`, `--u`, the metric, the generator and the key, whatever its dataset; `--runs` names the run folders instead. Runs with `--bias 0` are not pooled: they are the negatives. So give the runs for this table a folder of their own, either by writing them there with `--output-dir <folder>/<run>` or by moving them. Add one `--bias 0` run per model and dataset, with the decoding settings of the watermarked runs and `--u 200`, which serves both columns. Then run the script once per table column:
 

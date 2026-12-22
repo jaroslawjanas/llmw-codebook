@@ -14,7 +14,7 @@
 OUT=${OUT:-output/paper}                    # results folder; the tables and figures are in its results/
 MODELS=${MODELS:-"meta-llama/Llama-3.2-3B-Instruct mistralai/Mistral-7B-Instruct-v0.1"}
 DATASETS=${DATASETS:-"essays hc3"}          # of opengen, essays, hc3 and sar
-PROMPTS=${PROMPTS:-200}                     # watermarked texts per model and dataset
+PROMPTS=${PROMPTS:-2064}                    # watermarked texts per model and dataset: all of Essays, and as many of HC3 (always the same ones)
 BITS=${BITS:-24}
 TOKENS=${TOKENS:-127}                       # length of a text
 BIAS=${BIAS:-6}                             # strength of the watermark (delta)
