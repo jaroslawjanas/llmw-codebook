@@ -15,10 +15,12 @@ OUT=${OUT:-output/paper}                     # results folder; the tables and fi
 MODEL=${MODEL:-meta-llama/Llama-2-7b-hf}     # perplexity and diversity
 DATASET=${DATASET:-opengen}                  # opengen, essays, hc3, sar, or in full: "PATH CONFIG SPLIT COLUMN"
 PROMPTS=${PROMPTS:-all}                      # texts with and without the watermark; all: 7,711
-SECOND_PAIR=${SECOND_PAIR:-1}                # 0: leave out the second pair of texts, set by the next three (diversity only)
+SECOND_PAIR=${SECOND_PAIR:-1}                # 0: leave out the second pair of texts, set by the next five (diversity only)
 DIVERSITY_MODEL=${DIVERSITY_MODEL:-mistralai/Mistral-7B-Instruct-v0.1}  # the second pair, diversity only
 DIVERSITY_DATASET=${DIVERSITY_DATASET:-sar}
 DIVERSITY_PROMPTS=${DIVERSITY_PROMPTS:-all}  # all: 5,000
+DIVERSITY_WORDS=${DIVERSITY_WORDS:-300}      # how many words the model is asked for, and
+MAX_TOKENS=${MAX_TOKENS:-300}                # the limit of a text that goes on to its sentence end: as in llm-judge.sh, which has the same texts
 BITS=${BITS:-20}
 TOKENS=${TOKENS:-200}                        # length of a text
 BIAS=${BIAS:-6}                              # strength of the watermark (delta)
@@ -45,7 +47,7 @@ show cat "$RESULTS/diversity_$name/results.txt"
 
 if [ "$SECOND_PAIR" = 1 ]; then
     for bias in "$BIAS" 0; do
-        matched_run "$DIVERSITY_MODEL" "$DIVERSITY_DATASET" "$BITS" "$TOKENS" "$bias" "$DIVERSITY_PROMPTS"
+        matched_run "$DIVERSITY_MODEL" "$DIVERSITY_DATASET" "$BITS" "$TOKENS" "$DIVERSITY_WORDS" "$bias" "$DIVERSITY_PROMPTS"
     done
     name="$(short "$DIVERSITY_DATASET")"; run="$OUT/$name/u${TOKENS}_bias"
     step "$RESULTS/diversity_$name" python scripts/diversity.py --no-watermark-text "${run}0" --watermarked-text "$run$BIAS"

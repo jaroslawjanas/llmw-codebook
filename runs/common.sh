@@ -83,9 +83,12 @@ cross_model_unwatermarked() {    # cross_model_unwatermarked MODEL DATASET
     generate "$OUT/cross_model_unwatermarked/$(short "$1")_$(short "$2")" "$1" "$2" 16 "$NEGATIVE_TOKENS" 0 "$NEGATIVE_PROMPTS"
 }
 
-# texts for a comparison with and without the watermark (bias 0), all else equal
-matched_run() {                  # matched_run MODEL DATASET BITS TOKENS BIAS PROMPTS [SUFFIX main.py options]
-    generate "$OUT/$(short "$2")/u$4_bias$5${7:-}" "$1" "$2" "$3" "$4" "$5" "$6" "${@:8}"
+# texts for a comparison with and without the watermark (bias 0), all else equal. Each goes on after
+# TOKENS tokens to its first sentence end, the codeword starting over, at most to MAX_TOKENS. The model
+# is asked for WORDS words, more than it needs; the prompt is saved without that sentence.
+matched_run() {                  # matched_run MODEL DATASET BITS TOKENS WORDS BIAS PROMPTS [SUFFIX main.py options]
+    generate "$OUT/$(short "$2")/u$4_bias$6${8:-}" "$1" "$2" "$3" "$4" "$6" "$7" \
+        --max-tokens "$MAX_TOKENS" --prompt-suffix "The text must be at least $5 words long." "${@:9}"
 }
 
 # check_lengths: LENGTHS may hold cut and full; stop at anything else before the long part

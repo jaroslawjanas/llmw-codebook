@@ -30,10 +30,10 @@ tiny() {
         roc-curves)                 settings+=(BITS=10) ;;
         codebook-spread)            settings+=(MAX_BITS=8 SAMPLES=200) ;;
         tokenization-overhead)      settings+=(PROMPTS=3) ;;
-        text-quality)               settings+=(DIVERSITY_MODEL=$small DIVERSITY_PROMPTS=8) ;;
+        text-quality)               settings+=(DIVERSITY_MODEL=$small DIVERSITY_PROMPTS=24) ;;
         bias-ablation)              settings+=(BITS=10 PROMPTS=8 BIASES=6) ;;
         attack-robustness|decoders-on-attacked-texts) stand_in ;;
-        llm-judge)                  settings+=(PROMPTS=8 DECODINGS="greedy nucleus"); stand_in ;;
+        llm-judge)                  settings+=(PROMPTS=24 DECODINGS="greedy nucleus"); stand_in ;;
         *) echo "no tiny settings for '$1'; add them to docker/check_experiments.sh" >&2; return 1 ;;
     esac
 }

@@ -203,6 +203,8 @@ The first run with a new `(n, u, secret key, generator)` combination builds the 
 | Flag | Default | Description |
 |---|---|---|
 | `--model` | `facebook/opt-125m` | Hugging Face model ID. The model's chat template is applied when it has one; otherwise the raw prompt is used. |
+| `--max-tokens` | `--u` | Largest length of a text. If larger than `--u`, a text goes on after its `u` tokens to its first sentence end, and the codeword starts over. `generations.csv` then has `tokens_generated` and `ended` (`sentence`, `model`, or `limit` for a text without an end). |
+| `--prompt-suffix` | none | Text the model gets after every prompt, such as a wish for the length. The prompt is saved without it. |
 | `--temperature`, `--temp` | `0.0` | Sampling temperature. `0` means greedy selection. |
 | `--top-p` | `1.0` | Nucleus sampling threshold. `1.0` disables it. Ignored when the temperature is 0. |
 | `--context-window` | `1500` | Maximum number of context tokens kept during generation. |
@@ -326,7 +328,7 @@ A text generated without a watermark depends only on the model, the prompts and 
 | `perplexity.py` | Token-level perplexity of human, non-watermarked, and watermarked text under an evaluator model. Multi-GPU. |
 | `perplexity_boxplot.py` | Box plot of the perplexity results. |
 | `diversity.py` | Distinct-1, Distinct-2, and trigram repetition rate. CPU only. |
-| `llm_judge.py` | Pairwise LLM-as-a-judge comparison of watermarked and non-watermarked text, using an OpenAI-compatible API or a local model. The rubric is fixed to how believable a text is as a human-written product review or social media post, and the two runs are paired by identical prompt. |
+| `llm_judge.py` | Pairwise LLM-as-a-judge comparison of watermarked and non-watermarked text, using an OpenAI-compatible API or a local model. The rubric is fixed to how believable a text is as a human-written product review or social media post, and the two runs are paired by identical prompt. `--both-orders` judges each pair twice with the texts swapped, and a text wins only if it wins both times. Texts that ran into `--max-tokens` without an end are left out. |
 
 **API access.** The paraphrasing attack and the API judge call an OpenAI-compatible endpoint.
 
@@ -482,7 +484,7 @@ python scripts/benchmark_tokenizer.py --model meta-llama/Llama-2-7b-hf --n-promp
 
 **Text quality.** Each comparison needs a non-watermarked baseline and a watermarked run that share the model, `--dataset`, `--seed`, `--n-prompts`, `--n` and `--u`. For a matched comparison the baseline differs only by `--bias 0`. The paper's judge study gave the baseline `--temperature 0.6 --top-p 0.9` and the watermarked run greedy decoding; `perplexity.py` and `diversity.py` now list each source run's settings in `results.txt` and `sources.json`, and warn when two runs differ in more than the watermark.
 
-- Judge: Mistral 7B Instruct on SAR Prompts at `u = 127` and `u = 200`, judged by GLM 5.3 Flash (Gemma 4 31B IT in earlier versions of the paper).
+- Judge: Mistral 7B Instruct on SAR Prompts at `u = 127` and `u = 200`, each text going on to the end of its sentence (`--max-tokens 300`), judged in both orders by GLM 5.3 Flash (Gemma 4 31B IT in earlier versions of the paper).
 - Perplexity: Llama 2 7B on OpenGen at `u = 200`, evaluated with Gemma 4 31B.
 - Diversity: both of the above at `u = 200`.
 
