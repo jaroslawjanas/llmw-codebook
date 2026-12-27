@@ -85,6 +85,8 @@ step 20 "main.py with a context window of 40 tokens (the model's cache is trimme
     python main.py "${model[@]}" "${cuda[@]}" --context-window 40 --output-dir "$out/trimmed"
 step 5 "the first run is complete and recovered every payload" \
     python docker/check_env.py outputs "$out/bch"
+step 20 "main.py: a text that reads back as fewer than u tokens is kept, not scored, and the run goes on" \
+    python docker/check_env.py broken-text "$out/broken" "${model[@]}" "${cuda[@]}"
 # Negatives: the same prompts and four more, without a watermark, 200 tokens each. The
 # scripts cut each read to its first 127 bits; eight prompts leave texts in both halves
 # (odd prompts calibrate, even ones test) even when a text ends early.

@@ -8,6 +8,9 @@
     python docker/check_env.py outputs [--files-only] DIR ...
                                                  each folder is a complete run of main.py, and every payload in it
                                                  was recovered (--files-only: not the payloads)
+    python docker/check_env.py broken-text DIR MAIN_ARGUMENTS ...
+                                                 runs main.py with one text that reads back as fewer than u tokens:
+                                                 it is kept, not scored, and the run goes on
     python docker/check_env.py evaluation        the evaluation rules: Wilson intervals, the threshold at most the
                                                  target FPR, the three outcomes (a failed BCH decode is rejected)
     python docker/check_env.py matchrate DIR     the results of scripts/matchrate_at_fpr.py in DIR add up
@@ -353,7 +356,7 @@ def outputs(*folders):
             assert os.path.isfile(short_path), f"{folder}: short_generations.csv is missing"
             with open(short_path, newline="", encoding="utf-8") as f:
                 short = list(csv.DictReader(f))
-            assert all(len(row["decoded_codeword"]) == int(row["tokens_generated"]) < config["watermark"]["u"]
+            assert all(min(len(row["decoded_codeword"]), int(row["tokens_generated"])) < config["watermark"]["u"]
                        for row in short), f"{folder}: a row of short_generations.csv is not a short text"
             numbers = {int(row["prompt_number"]) for row in rows} | {int(row["prompt_number"]) for row in short}
             assert len(numbers) == len(rows) + len(short), f"{folder}: a prompt is both scored and short"
@@ -576,6 +579,50 @@ def auroc(folder):
         print(f"  {source} negatives: AUROC {r['auroc']:.4f} (curve of {len(part)} points)")
 
 
+def broken_text(folder, *arguments):
+    """Run main.py with one text that reads back as fewer than u tokens: it is kept, not scored, and the run goes on.
+
+    Such texts are rare (one in a set of 2,000 stopped a run: it ended in broken characters), so one is made
+    here. The first full text loses its second half between the model and the decoder.
+    """
+    import csv
+    import multiprocessing
+    import main
+    decode = main.LLMWatermarkDecoder.decode
+    broken = []
+
+    def lossy(self, generated, *args, **kwargs):
+        result = decode(self, generated, *args, **kwargs)
+        if broken or len(result[0]) < self.u:
+            return result
+        broken.append(generated)
+        return decode(self, generated[:len(generated) // 2], *args, **kwargs)
+
+    main.LLMWatermarkDecoder.decode = lossy
+    multiprocessing.set_start_method("spawn", force=True)  # as main.py does when it is started itself
+    sys.argv = ["main.py", *arguments, "--output-dir", folder]
+    main.main()
+    assert broken, "no text of the run reached u tokens, so this run tested nothing"
+
+    with open(os.path.join(folder, "config.json"), encoding="utf-8") as f:
+        config = json.load(f)
+    u = config["watermark"]["u"]
+    files = {}
+    for name in ("generations.csv", "short_generations.csv"):
+        with open(os.path.join(folder, name), encoding="utf-8", newline="") as f:
+            files[name] = list(csv.DictReader(f))
+    scored, short = files.values()
+    assert all(len(row["decoded_codeword"]) == u for row in scored), f"{folder}: a scored text without {u} bits"
+    lost = [row for row in short if int(row["tokens_generated"]) >= u > len(row["decoded_codeword"])]
+    assert [row["generated_text"] for row in lost] == broken, f"{folder}: the broken text is not in short_generations.csv"
+    with open(os.path.join(folder, "results.txt"), encoding="utf-8") as f:
+        assert "read back as fewer: 1\n" in f.read(), f"{folder}: results.txt does not count the broken text"
+    numbers = sorted(int(row["prompt_number"]) for row in scored + short)
+    assert numbers == list(range(1, int(config["dataset"]["n_prompts"]) + 1)), f"{folder}: prompts {numbers}"
+    print(f"  prompt {lost[0]['prompt_number']} was read as {len(lost[0]['decoded_codeword'])} of {u} bits: kept, not scored; "
+          f"{len(scored)} texts scored")
+
+
 def record(*flags):
     if os.path.exists(REFERENCE) and "--overwrite" not in flags:
         sys.exit(f"{REFERENCE} exists. It is the reference every environment is compared with; "
@@ -593,7 +640,7 @@ def record(*flags):
 if __name__ == "__main__":
     checks = {"card": card, "packages": packages, "reference": reference, "paper-row": paper_row,
               "order": order, "outputs": outputs, "evaluation": evaluation, "matchrate": matchrate,
-              "attack": attack, "auroc": auroc, "record": record}
+              "attack": attack, "auroc": auroc, "broken-text": broken_text, "record": record}
     if len(sys.argv) < 2 or sys.argv[1] not in checks:
         sys.exit(__doc__)
     checks[sys.argv[1]](*sys.argv[2:])
