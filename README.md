@@ -248,7 +248,7 @@ output/<model>_<dataset>_n<n>_u<u>_c-<generator>_<distance>_<timestamp>/
 ├── results.txt       match rate, bit accuracy, TI corrections, timings
 ├── generations.csv   one row per scored text (see below)
 ├── generations.txt   prompts and generated texts in readable form
-└── short_generations.csv   texts that ended before u tokens: kept, not scored
+└── short_generations.csv   texts with fewer than u tokens, or fewer than u bits read: kept, not scored
 ```
 
 The `<dataset>` part is empty with `--prompt` and is the file's base name for a local file. With `--output-dir <folder>` the files go to that folder instead, which lets a script name the run in advance.
@@ -259,7 +259,7 @@ The `<dataset>` part is empty with `--prompt` and is the file's base name for a 
 
 `generations.csv` has the columns `prompt_number` (the number `generations.txt` gives the prompt, 1 for the first), `prompt_text`, `codeword`, `watermark`, `decoded_codeword`, `retrieved_watermark`, `successful_watermark`, `distance`, `runner_up_distance`, `generated_token_ids`, `decoded_token_ids`, and `generated_text`. Here `watermark` is the embedded payload and `retrieved_watermark` the extracted one. `runner_up_distance` is the distance of the second-closest codeword: when it equals `distance`, two IDs are equally near (a tie), and the analysis scripts count the text as rejected rather than trust whichever ID the search met first.
 
-Only texts that reach the full `u` tokens are scored. A text that hits end-of-sequence early is counted in "total prompts processed" but is excluded from the match rate and appears in neither `generations.csv` nor `generations.txt`. It is kept in `short_generations.csv`, which is written even when it is empty: the prompt, the payload, the number of tokens generated, the tokens, and the bits the decoder reads from them. An analysis can then decide what such a text counts as.
+Only texts that reach the full `u` tokens are scored. A text that hits end-of-sequence early is counted in "total prompts processed" but is excluded from the match rate and appears in neither `generations.csv` nor `generations.txt`. It is kept in `short_generations.csv`, which is written even when it is empty: the prompt, the payload, the number of tokens generated, the tokens, and the bits the decoder reads from them. An analysis can then decide what such a text counts as. A text of `u` tokens that reads back as fewer, for example because it ends in broken characters, is treated the same way; `results.txt` counts these separately.
 
 ## Python API
 

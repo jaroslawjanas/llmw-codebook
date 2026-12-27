@@ -112,6 +112,8 @@ step 20 "main.py --max-tokens: the texts go on to a sentence end, the codeword s
     python main.py "${model[@]}" "${cuda[@]}" --distance hamming --max-tokens 300 --prompt-suffix "Tell me all of it." --output-dir "$out/longer"
 step 5 "these texts end where they should and carry the repeated codeword" \
     python docker/check_env.py longer "$out/longer" "$device"
+step 20 "main.py: a text that reads back as fewer than u tokens is kept, not scored, and the run goes on" \
+    python docker/check_env.py broken-text "$out/broken" "${model[@]}" "${cuda[@]}" --distance hamming
 step 2 "the judge's answers are counted per pair" python docker/check_env.py judge
 step 5 "the first two runs are complete and found every payload" \
     python docker/check_env.py outputs "$out/hamming" "$out/levenshtein"

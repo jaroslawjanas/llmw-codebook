@@ -452,7 +452,8 @@ def main():
     total_ti_unresolved             = 0     # Texts in which the TI correction found no token that round-trips
     texts_read_back_differently     = 0     # Texts whose tokens, read back from the text, are not the generated ones
     endings                         = {}    # With --max-tokens: how many texts ended at a sentence, by the model, at the limit
-    short_generations               = []    # Texts that ended before u tokens: saved, not scored
+    short_generations               = []    # Texts with fewer than u tokens or bits read: saved, not scored
+    read_back_short                 = 0     # Those of them that have u tokens but read back as fewer
     codebook_search_times           = []
     queue_wait_times                = []    # Time spent waiting for GPU queue
     generation_times                = []    # Per-prompt generation time (from GPU worker)
@@ -568,22 +569,29 @@ def main():
             print(f"{'_'*14}\n")
 
 
-        # Skip watermark recovery if generated text is shorter than codeword length.
+        # Decode watermark bits from the generated text
+        decoded_codeword, decoded_tokens_length, decoded_token_ids = decoder.decode(
+            generated_ids if args.bypass_tokenization else generated_text)
+
+        # Skip watermark recovery if fewer than u bits can be used: the text ended before u tokens,
+        # or it has u tokens but reads back as fewer. The second happens when the TI correction gave
+        # up, for example at a row of broken characters, which come back as other, fewer tokens.
         # The text and what the decoder reads from it are kept in short_generations.csv,
         # so that a later analysis can decide what a text of this kind counts as.
-        if len(generated_ids) < args.u:
+        if len(generated_ids) < args.u or len(decoded_codeword) < args.u:
+            read_back_short += int(len(generated_ids) >= args.u)
             if args.verbose:
-                print(f"Skipping watermark recovery for prompt {prompt_idx + 1}: generated {len(generated_ids)} tokens < {args.u} codeword length")
-            short_bits, _, short_token_ids = decoder.decode(generated_ids if args.bypass_tokenization else generated_text)
+                print(f"Skipping watermark recovery for prompt {prompt_idx + 1}: generated {len(generated_ids)} tokens, "
+                      f"read {len(decoded_codeword)} bits, codeword length {args.u}")
             short_generations.append({
                 "prompt_number": prompt_idx + 1,
                 "prompt_text": prompt,
                 "codeword": ''.join(map(str, codeword)),
                 "watermark": int(watermark_identity),
                 "tokens_generated": len(generated_ids),
-                "decoded_codeword": ''.join(map(str, short_bits)),
+                "decoded_codeword": ''.join(map(str, decoded_codeword)),
                 "generated_token_ids": generated_ids,
-                "decoded_token_ids": short_token_ids,
+                "decoded_token_ids": decoded_token_ids,
                 "generated_text": generated_text,
             })
             processing_progress.update(1)
@@ -598,11 +606,6 @@ def main():
         if ending:
             endings[ending["ended"]] = endings.get(ending["ended"], 0) + 1
         
-        # Decode watermark
-        if args.bypass_tokenization:
-            decoded_codeword, decoded_tokens_length, decoded_token_ids = decoder.decode(generated_ids)
-        else:
-            decoded_codeword, decoded_tokens_length, decoded_token_ids = decoder.decode(generated_text)
         if list(decoded_token_ids) != list(generated_ids):
             texts_read_back_differently += 1
         
@@ -848,6 +851,7 @@ def main():
         f.write(f"Texts with a token the TI correction could not resolve: {total_ti_unresolved}\n")
         f.write(f"Texts read back as other tokens than generated: {texts_read_back_differently} out of {full_generation_prompts}\n")
         f.write(f"Texts shorter than u tokens (in short_generations.csv, not scored): {len(short_generations)}\n")
+        f.write(f"  of these, generated with u tokens but read back as fewer: {read_back_short}\n")
         if args.max_tokens > args.u:
             f.write(f"Texts that went on after u tokens (at most {args.max_tokens}): {endings.get('sentence', 0)} to a sentence end, "
                     f"{endings.get('model', 0)} until the model ended them, {endings.get('limit', 0)} to the limit without an end\n")
